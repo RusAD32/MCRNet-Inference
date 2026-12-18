@@ -9,7 +9,7 @@
 
 namespace dereverb
 {
-// Model IDs match the inference slots. Fast has no learner.
+// Model IDs match the inference slots.
 enum class RoomModel { wide = 0, alternate = 1, fast = 2, large = 3 };
 enum class RoomQuality { standard = 0, light = 1, full = 2 };
 
@@ -50,7 +50,7 @@ private:
     std::unique_ptr<Store> store;
 };
 
-// One per independent Wide or Large MCRNet stream. The scheduler, not a particular
+// One per independent MCRNet stream. The scheduler, not a particular
 // device, owns the learner so a CPU/GPU crossfade records each hop only once.
 class RoomLearning final
 {
@@ -69,7 +69,7 @@ public:
     bool captureDue() const noexcept;
     void captureBands (const float*, const float*) noexcept;
     // Called after inference, before inverse FFT/overlap-add. Wet is the
-    // interleaved spectrum at input time. The estimate trails by 8 or 160 hops.
+    // interleaved spectrum at input time. The estimate trails by 2, 8 or 160 hops.
     void processFrame (const float* wet, RealFFT::Complex* estimate, const float* window,
                        RealFFT& fft) noexcept;
     // Once per completed output hop, after any device crossfade.

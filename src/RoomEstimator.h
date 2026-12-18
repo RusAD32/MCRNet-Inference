@@ -22,5 +22,5 @@ public:
     virtual void copyHistory (const RoomEstimator& source, bool pending) noexcept = 0;
 };
 
-std::unique_ptr<RoomEstimator> makeRoomEstimator (RoomEstimator::Kind, bool large, const RoomWeights&);
+std::unique_ptr<RoomEstimator> makeRoomEstimator (RoomEstimator::Kind, int future, const RoomWeights&);
 }

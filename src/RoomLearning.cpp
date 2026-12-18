@@ -29,15 +29,16 @@ struct Geometry
     const int tag;
     const RoomModel model = RoomModel (tag % 4);
     const RoomQuality quality = RoomQuality (tag / 4);
+    const bool compact = model == RoomModel::fast;
     const bool large = model == RoomModel::large;
     const bool learned = quality != RoomQuality::standard;
-    const int band = 96 * (large ? 448 : model == RoomModel::alternate ? 144 : 128);
-    const int lookahead = large ? 160 : 8;
-    const int support = large ? 48 : 8;
+    const int band = 96 * (compact ? 48 : large ? 448 : model == RoomModel::alternate ? 144 : 128);
+    const int lookahead = compact ? 2 : large ? 160 : 8;
+    const int support = large ? 48 : lookahead;
     const int future = support * hop;
     const int taps = future + past + 1;
     const int parts = (taps + hop - 1) / hop;
-    const int extra = large ? 0 : 2; // backend padding after a complete synthesis hop
+    const int extra = (large || compact) ? 0 : 2; // backend padding after a complete synthesis hop
     const float phase = learned ? .78f : .67f;
     const float magnitude = learned ? (large ? .22f : .11f) : 0.f;
     RoomEstimator::Kind kind() const noexcept
@@ -118,7 +119,7 @@ struct Fitter : Geometry
     // analysis window at a refresh. Retain up to four of those groups.
     struct Extension
     {
-        explicit Extension (const Geometry& g, const RoomWeights& weights) : estimator (makeRoomEstimator (g.kind(), g.large, weights))
+        explicit Extension (const Geometry& g, const RoomWeights& weights) : estimator (makeRoomEstimator (g.kind(), g.future, weights))
         {
             for (auto& frame : saved) frame = std::make_unique<Earlier>();
         }
@@ -473,17 +474,22 @@ struct RoomMonitor::Store
 {
     static constexpr int configs = 12;
     static constexpr uint32_t linked = 1, left = 2, right = 4, stereo = left | right;
-    static constexpr uint32_t lockBit = 1u << 31;
-    static bool valid (int tag) noexcept { return tag >= 0 && tag < configs && tag % 4 != int (RoomModel::fast); }
+    static constexpr uint64_t lockBit = uint64_t { 1 } << (configs * 3);
+    static bool valid (int tag) noexcept { return tag >= 0 && tag < configs; }
     struct Profile
     {
-        uint32_t epoch = 0, flags = 0;
-        // Three bits for each of the nine supported combinations.
-        static int shift (int tag) noexcept { return 3 * ((tag / 4) * 3 + (tag % 4 == 3 ? 2 : tag % 4)); }
-        uint32_t mask (int tag) const noexcept { return valid (tag) ? (flags >> shift (tag)) & 7u : 0; }
+        // A single lock-free snapshot for all twelve three-bit channel
+        // masks, the shared freeze flag and the generation of the active fit.
+        uint64_t epoch : 27 = 0;
+        uint64_t flags : 37 = 0;
+        static int shift (int tag) noexcept { return 3 * tag; }
+        uint32_t mask (int tag) const noexcept
+        {
+            return valid (tag) ? uint32_t ((flags >> shift (tag)) & 7u) : 0;
+        }
         void set (int tag, uint32_t m) noexcept
         {
-            flags = (flags & ~(7u << shift (tag))) | (m << shift (tag));
+            flags = (flags & ~(uint64_t { 7 } << shift (tag))) | (uint64_t { m } << shift (tag));
         }
         bool has (int tag, int ch) const noexcept { return (mask (tag) & (linked | (left << ch))) != 0; }
         bool frozen() const noexcept { return (flags & lockBit) != 0; }
@@ -573,7 +579,7 @@ bool RoomMonitor::separateChannels() const noexcept
 void RoomMonitor::resetCapture() noexcept { progress.store (0); }
 void RoomMonitor::forgetModel (RoomModel model) noexcept
 {
-    if (model == RoomModel::fast) return;
+    if (int (model) < 0 || int (model) >= 4) return;
     auto before = store->current.load();
     for (;;)
     {
@@ -593,7 +599,7 @@ void RoomMonitor::forgetModel (RoomModel model) noexcept
 void RoomMonitor::forgetAll() noexcept
 {
     auto p = store->current.load();
-    while (! store->current.compare_exchange_weak (p, Store::Profile { p.epoch + 1 })) {}
+    while (! store->current.compare_exchange_weak (p, Store::Profile { p.epoch + 1u })) {}
     store->newProfile.store (false);
     progress.store (0);
 }
@@ -676,7 +682,7 @@ bool RoomMonitor::restore (const void* data, size_t bytes, bool freezeOnLoad)
     const int version = legacy ? 1 : read();
     if (! legacy && version != 2 && version != 3) return false;
     const int count = version == 3 ? read() : 1;
-    if (count < 1 || count > 9) return false;
+    if (count < 1 || count > Store::configs) return false;
     Store::Profile next;
     Store::Bank incoming;
     for (int i = 0; i < count; ++i)
@@ -832,7 +838,7 @@ struct RoomLearning::Impl : Geometry
         if (elapsed >= historyHops && (elapsed - historyHops) % refresh == 0) s.hasBands = false;
         // Large's correction uses 48 hops of future microphone input while
         // its neural prediction trails by 160. Tap the original samples 112
-        // hops back. Wide uses the current input and its existing eight hops.
+        // hops back. Fast and Wide use all their available preview.
         if (learned) guard.observe (input);
         const int length = lookahead + overlap + 1;
         s.raw = (s.raw + 1) % length;
@@ -1082,7 +1088,7 @@ void RoomLearning::copyStateFrom (const RoomLearning& other) noexcept
 }
 bool RoomLearning::acceptsBandSize (size_t elements) const noexcept
 {
-    return impl->model != RoomModel::fast && elements == static_cast<size_t> (impl->band);
+    return elements == static_cast<size_t> (impl->band);
 }
 void RoomLearning::beginHop (const float* input, bool learn, bool change, bool offline, bool linked) noexcept
 {

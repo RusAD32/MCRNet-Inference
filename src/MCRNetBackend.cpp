@@ -400,7 +400,7 @@ public:
         // Publish the input position only after successful inference. On
         // retry the same input overwrites the same uncommitted ring samples.
         const auto end=received+externalHop;
-        while(nextFrame+n-left<=end) { runFrame(nextFrame,lookahead && !compact ? room : nullptr);nextFrame+=modelHop; }
+        while(nextFrame+n-left<=end) { runFrame(nextFrame,lookahead ? room : nullptr);nextFrame+=modelHop; }
         received=end;
         if(received<=description.intrinsicLatency) {std::fill_n(output,externalHop,0.f);return;}
         for(int j=0;j<externalHop;++j) {

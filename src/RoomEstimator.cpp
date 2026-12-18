@@ -28,18 +28,18 @@ static bool canUseRoomAvx() noexcept
 }
 #endif
 
-std::unique_ptr<RoomEstimator> makeRoomEstimator (RoomEstimator::Kind kind, bool large, const RoomWeights& blobs)
+std::unique_ptr<RoomEstimator> makeRoomEstimator (RoomEstimator::Kind kind, int future, const RoomWeights& blobs)
 {
-    const auto create = [kind, large] (std::span<const char> blob, int count) -> std::unique_ptr<RoomEstimator>
+    const auto create = [kind, future] (std::span<const char> blob, int count) -> std::unique_ptr<RoomEstimator>
     {
         if (blob.size() != size_t (count) * sizeof (float)) throw std::runtime_error ("Invalid room filter weights");
         std::vector<float> weights (static_cast<size_t> (count));
         std::memcpy (weights.data(), blob.data(), blob.size());
 #if DEREVERB_HAVE_ROOM_AVX
         if (canUseRoomAvx())
-            return makeAvxRoomEstimator (int (kind), weights.data(), count, large ? 24576 : 4096);
+            return makeAvxRoomEstimator (int (kind), weights.data(), count, future);
 #endif
-        return std::make_unique<Worker> (int (kind), weights.data(), count, large ? 24576 : 4096);
+        return std::make_unique<Worker> (int (kind), weights.data(), count, future);
     };
     switch (kind)
     {

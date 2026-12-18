@@ -80,8 +80,10 @@ and device failure. The thread count controls CPU inference.
 For room learning, keep a separate RoomMonitor alive for each instance.
 Call configure(variant, quality) before constructing the engine, pass its
 address as the final constructor argument and call setRoomLearning(true).
-Skip the monitor for fast. Standard needs no extra weights. Light uses
-the broad blob, Full uses delay for the Wide variants and adaptive for Large.
+All four variants support a monitor. Fast uses two hops of preview, Wide
+and Alternate use eight, and Large uses 48 for its filter. Standard needs
+no extra weights. Light uses the broad blob. Full uses delay for Fast and
+both Wide variants and adaptive for Large.
 Pass the raw filter bytes as RoomWeights to the monitor and keep them alive.
 Use save() and restore() to persist the profile with a project.
 
