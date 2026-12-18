@@ -1,0 +1,5 @@
+/build*/
+/Dependencies/
+*.onnx
+*.bin
+CMakeUserPresets.json
