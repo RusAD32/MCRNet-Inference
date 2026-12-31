@@ -3,9 +3,15 @@
 #include "GpuInference.h"
 #include <chrono>
 namespace dereverb {
-struct TcnStreamIdentity {const void* data=nullptr;std::size_t bytes=0;std::shared_ptr<const void> owner{};};
-struct TcnGpuOptions {bool residentState=true;bool cudaGraph=false;bool preparedCoreML=true;bool shareCoreMLSession=false;std::string engineCachePath;std::string cachePrefix;bool cudaBlockingWait=true;};
-enum class SpectrumLayout { memoryTcn, plainTcn, mel, lookaheadMel, compactPreview, largeJoint };
+struct MCRNetGpuOptions {
+    bool residentState = true;
+    bool cudaGraph = false;
+    bool shareCoreMLSession = false;
+    std::string engineCachePath;
+    std::string cachePrefix;
+    bool cudaBlockingWait = true;
+};
+enum class SpectrumLayout { lookaheadMel, compactPreview, largeJoint };
 // Optional CPU session sharing. Create one token per engine, shared by its
 // channels. Report active transport, offline processing and live input from
 // the host callback. Stopped hosts can cease delivering callbacks entirely.
@@ -18,11 +24,11 @@ struct CpuSharing {
     std::weak_ptr<void> session; // Diagnostics only, assigned during factory creation.
 };
 // Describe a model without loading its weights or creating a session.
-BackendInfo newTcnTiming(SpectrumLayout, int modelHop);
-// GPU resources are shared using the immutable embedded model address as identity.
-// Keep model bytes and their address stable for the lifetime of these factories.
-BackendFactory makeNewTcnFactory(const void* data, std::size_t bytes, bool openvino,
-                                      const char* label, int modelHop, int hidden, int threads=0, SilenceTail tail={},
-                                      GpuProvider gpu=GpuProvider::none,TcnStreamIdentity identity={},TcnGpuOptions options={},
-                                      SpectrumLayout layout=SpectrumLayout::memoryTcn, std::shared_ptr<CpuSharing> sharing={});
+BackendInfo mcrnetTiming(SpectrumLayout, int modelHop);
+// A file-backed model needs an owner when a shared CPU pool can recompile it.
+// Embedded models have static storage. The weights identify the session.
+BackendFactory makeMCRNetFactory(const void* data, std::size_t bytes, bool openvino,
+                                 const char* label, int modelHop, int hidden, int threads, SilenceTail tail,
+                                 GpuProvider gpu, std::shared_ptr<const void> owner, MCRNetGpuOptions options,
+                                 SpectrumLayout layout, std::shared_ptr<CpuSharing> sharing={});
 }

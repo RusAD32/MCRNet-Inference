@@ -87,9 +87,6 @@ GpuProvider availableGpuProvider() noexcept
         auto has=[&](const char* name){return std::find(providers.begin(),providers.end(),name)!=providers.end();};
 #if !defined(__APPLE__)
         if(has("CUDAExecutionProvider") && hasCudaDevice()){
-#if DEREVERB_TENSORRT
-            if(has("TensorrtExecutionProvider"))return GpuProvider::tensorRT;
-#endif
             return GpuProvider::cuda;
         }
 #endif
@@ -129,7 +126,7 @@ const char* gpuProviderName(GpuProvider p) noexcept
 {
     switch(p) {case GpuProvider::cuda:return "CUDA";case GpuProvider::directML:return "DirectML";
         case GpuProvider::coreML:return "CoreML";case GpuProvider::migraphX:return "MIGraphX";
-        case GpuProvider::openVino:return "OpenVINO GPU";case GpuProvider::tensorRT:return "TensorRT";default:return "CPU";}
+        case GpuProvider::openVino:return "OpenVINO GPU";default:return "CPU";}
 }
 struct GpuController::Slot
 {
@@ -141,7 +138,7 @@ struct GpuController::Slot
     void* context=nullptr;
     std::binary_semaphore finished{0};
 };
-GpuController::GpuController(GpuProvider p,std::string cache):provider(p),cacheDirectory(std::move(cache)){}
+GpuController::GpuController(GpuProvider p):provider(p){}
 GpuController::~GpuController()
 {
     {const std::lock_guard lock(mutex);stopping=true;}

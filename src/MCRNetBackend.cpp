@@ -4,7 +4,6 @@
 #include "MCRNetBackend.h"
 #include "MCRNetHistory.h"
 #include "CudaStateIo.h"
-#include "TensorRtRuntime.h"
 #include <cstdlib>
 #include "GpuProfiling.h"
 #include "OnnxRuntime.h"
@@ -55,7 +54,7 @@
 
 namespace dereverb {
 namespace {
-constexpr int maxWindow=4096, externalHop=512, maxBins=maxWindow/2+1, maxSlots=25, ringSize=8192;
+constexpr int maxWindow=3072, externalHop=512, maxBins=maxWindow/2+1, maxSlots=23, ringSize=8192;
 constexpr int melLookaheadHops=8, melFineChannels=16, melBands=96;
 #if defined(__linux__) && defined(DEREVERB_LINUX_CUDA_ROOT)
 void loadLocalCudaRuntime()
@@ -179,15 +178,13 @@ struct Resources {
     bool serializeGpu=true;
     bool resident=false;
     bool cudaGraph=false;
-    bool manualCapture=false;
     const void* modelIdentity=nullptr;
     std::size_t modelBytes=0;
     const char* expectedProvider="";
-    std::atomic<bool> gpuNodesAssigned{false},fullyTensorRt{false};
+    std::atomic<bool> gpuNodesAssigned{false};
     static void ORT_API_CALL log(void* context,OrtLoggingLevel,const char*,const char*,const char*,const char* message) noexcept
     {
         auto* resource=static_cast<Resources*>(context);
-        if(message && std::strstr(message,"All nodes placed on [TensorrtExecutionProvider]"))resource->fullyTensorRt.store(true);
         if(message && std::strstr(message,"placed on [") && std::strstr(message,resource->expectedProvider))
             resource->gpuNodesAssigned.store(true);
     }
@@ -196,7 +193,6 @@ struct Resources {
     Ort::Env env=makeOnnxEnvironment(ORT_LOGGING_LEVEL_WARNING,"MCRNet");
     Resources() {env.DisableTelemetryEvents();}
     std::shared_ptr<CudaTransfers> transfers;
-    std::shared_ptr<TensorRtRuntime> tensorRt;
 #if defined(_WIN32)
     ov::Core core;
 #endif
@@ -232,7 +228,7 @@ ov::Core& ovCore() { static ov::Core core; return core; }
 int previewSamples(SpectrumLayout layout, int modelHop) {
     return (layout==SpectrumLayout::largeJoint ? LargeHistory::preview :
             layout==SpectrumLayout::compactPreview ? 2 :
-            layout==SpectrumLayout::lookaheadMel ? melLookaheadHops : 0)*modelHop;
+            melLookaheadHops)*modelHop;
 }
 class Backend final : public EnhancementBackend {
 public:
@@ -242,12 +238,9 @@ public:
       : resources(std::move(shared)), openvino(useOv), modelHop(internalHop), name(std::move(label)),
         silenceTail(std::move(tail)), compact(layout==SpectrumLayout::compactPreview),
         large(layout==SpectrumLayout::largeJoint),
-        zeroPast(compact || large || layout==SpectrumLayout::mel || layout==SpectrumLayout::lookaheadMel),
-        lookahead(previewSamples(layout,modelHop)),
-        n(zeroPast?3072:4096), bins(n/2+1),
-        slots(large?23:lookahead?8:zeroPast?5:layout==SpectrumLayout::plainTcn?24:maxSlots),
-        outputs(large?16:slots+1), left(zeroPast?n-modelHop:n/2), fft(n),
-        description(newTcnTiming(layout,modelHop)),
+        lookahead(previewSamples(layout,modelHop)), n(maxWindow), bins(maxBins),
+        slots(large?23:8), outputs(large?16:slots+1), left(n-modelHop), fft(n),
+        description(mcrnetTiming(layout,modelHop)),
         memory(Ort::MemoryInfo::CreateCpu(OrtArenaAllocator,OrtMemTypeDefault)) {
         description.name=name;
         if(compact) compactHistory=std::make_unique<CompactHistory>();
@@ -255,12 +248,12 @@ public:
         runOptions.SetRunLogSeverityLevel(ORT_LOGGING_LEVEL_WARNING);
         for(int i=0;i<n;++i) {
             window[i]=.5f-.5f*std::cos(2*std::numbers::pi*i/n);
-            if(zeroPast) window[i]=std::sqrt(window[i]);
+            window[i]=std::sqrt(window[i]);
         }
         using Shape=std::vector<int64_t>;
-        const int global=large?1024:layout!=SpectrumLayout::lookaheadMel?128:hidden==144?256:384;
+        const int global=large?1024:compact?128:hidden==144?256:384;
         const int pending=compact?1:melLookaheadHops;
-        const Shape spec=zeroPast ? Shape{1,1,bins,2} : Shape{1,bins,1,2};
+        const Shape spec{1,1,bins,2};
         std::vector<Shape> shapes{spec}, resultShapes;
         std::vector<size_t> ports;
         if(large) {
@@ -281,14 +274,8 @@ public:
             }
         } else {
             inNames[0]="spectrum";outNames[0]="estimate";
-            if(zeroPast) {
-                shapes.insert(shapes.end(),{spec,{1,1,bins},{1,1,global},{1,melBands,hidden},{1,melBands,hidden}});
-                if(lookahead) shapes.insert(shapes.end(),{{1,pending,bins,2},{1,pending,bins,melFineChannels},
-                                                          {1,pending,melBands,hidden}});
-            } else {
-                for(int i=0;i<slots;++i)
-                    shapes.push_back(i<24 ? Shape{1,hidden,2*(1<<(i%4))} : Shape{1,342,2,4});
-            }
+            shapes.insert(shapes.end(),{spec,{1,1,bins},{1,1,global},{1,melBands,hidden},{1,melBands,hidden},
+                                        {1,pending,bins,2},{1,pending,bins,melFineChannels},{1,pending,melBands,hidden}});
             resultShapes=shapes;
             for(int i=0;i<=slots;++i) {
                 ports.push_back(i);
@@ -361,9 +348,9 @@ public:
                 cudaIo=std::make_unique<CudaStateIo>(session,resources->transfers,shapes,
                     std::vector<std::string>(inNames.begin(),inNames.begin()+slots+1),
                     std::vector<std::string>(outNames.begin(),outNames.begin()+outputs),
-                    resources->cudaGraph,resources->manualCapture,resultShapes,ports,
+                    resources->cudaGraph,resultShapes,ports,
                     large?4:0,large || compact?5:slots,layout==SpectrumLayout::lookaheadMel?melLookaheadHops:0);
-                if(resources->cudaGraph && !resources->manualCapture)
+                if(resources->cudaGraph)
                     resources->sharedGraph=std::make_unique<SharedGraph>(std::move(cudaIo));
             }
         }
@@ -409,7 +396,7 @@ public:
     bool canRetryFailedHop() const noexcept override {
         // A/B/C have a single inference and a small active input bank. Keep
         // Large's checkpoint incremental to avoid copying 55 MiB on dropout.
-        return zeroPast && !large && modelHop==externalHop;
+        return !large && modelHop==externalHop;
     }
     void processHop(const float* input,float* output) override {
         processRoomHop(input,output,nullptr);
@@ -419,13 +406,13 @@ public:
         // Publish the input position only after successful inference. On
         // retry the same input overwrites the same uncommitted ring samples.
         const auto end=received+externalHop;
-        while(nextFrame+n-left<=end) { runFrame(nextFrame,lookahead ? room : nullptr);nextFrame+=modelHop; }
+        while(nextFrame+n-left<=end) { runFrame(nextFrame,room);nextFrame+=modelHop; }
         received=end;
         if(received<=description.intrinsicLatency) {std::fill_n(output,externalHop,0.f);return;}
         for(int j=0;j<externalHop;++j) {
             auto pos=nextOutput+j;auto index=pos%ringSize;
             output[j]=weight[index]>1e-12f ? sum[index]/weight[index] : 0.f;
-            if(!std::isfinite(output[j]))throw std::runtime_error("Nonfinite TCN output");
+            if(!std::isfinite(output[j]))throw std::runtime_error("Nonfinite MCRNet output");
             sum[index]=weight[index]=0;
         }
         nextOutput+=externalHop;
@@ -452,7 +439,7 @@ private:
         { DEREVERB_PROFILE_SCOPE(window);
         for(int i=0;i<n;++i) {
             auto source=center+i-left;
-            auto sample=source<0 && zeroPast?0.f:inputRing[std::abs(source)%ringSize];
+            auto sample=source<0?0.f:inputRing[source%ringSize];
             zero=zero && sample==0;
             time[i]=sample*window[i];
         }
@@ -512,7 +499,7 @@ private:
         }
     }
     std::shared_ptr<Resources> resources;bool openvino;int modelHop;std::string name;SilenceTail silenceTail;
-    const bool compact,large,zeroPast;
+    const bool compact,large;
     const int lookahead,n,bins,slots,outputs,left;
     std::unique_ptr<CompactHistory> compactHistory;
     std::unique_ptr<LargeHistory> largeHistory;
@@ -539,7 +526,7 @@ private:
 #endif
 };
 }
-BackendInfo newTcnTiming(SpectrumLayout layout,int modelHop) {
+BackendInfo mcrnetTiming(SpectrumLayout layout,int modelHop) {
     const bool compact=layout==SpectrumLayout::compactPreview;
     const bool large=layout==SpectrumLayout::largeJoint;
     const auto preview=previewSamples(layout,modelHop);
@@ -575,25 +562,24 @@ static void gatherProjectionFrame(const std::shared_ptr<ov::Model>& graph)
 }
 #endif
 
-BackendFactory makeNewTcnFactory(const void* data,std::size_t bytes,bool openvino,
-                                      const char* label,int modelHop,int hidden,int threads,SilenceTail tail,GpuProvider gpu,TcnStreamIdentity identity,TcnGpuOptions gpuOptions,SpectrumLayout layout,std::shared_ptr<CpuSharing> sharing) {
+BackendFactory makeMCRNetFactory(const void* data,std::size_t bytes,bool openvino,
+                                      const char* label,int modelHop,int hidden,int threads,SilenceTail tail,GpuProvider gpu,std::shared_ptr<const void> owner,MCRNetGpuOptions gpuOptions,SpectrumLayout layout,std::shared_ptr<CpuSharing> sharing) {
     if(threads==0)threads=defaultInferenceThreads();
-    if(threads<1)throw std::runtime_error("Invalid TCN thread count");
+    if(threads<1)throw std::runtime_error("Invalid MCRNet thread count");
     if(gpu!=GpuProvider::none)openvino=gpu==GpuProvider::openVino;
     if(gpu!=GpuProvider::none)sharing.reset();
     // Embedded model identity + configuration. Weak entries release VRAM when
     // the last instance is destroyed. Stream buffers never enter this cache.
-    using Key=std::tuple<const void*,std::size_t,const void*,std::size_t,int,int,bool,bool,bool,std::string,std::string,bool,SpectrumLayout,int,int>;
+    using Key=std::tuple<const void*,std::size_t,int,int,bool,bool,bool,std::string,std::string,bool,SpectrumLayout,int,int>;
     static std::mutex gpuMutex,cpuMutex;
     static std::map<Key,std::weak_ptr<Resources>> gpuCache,cpuCache;
     auto& cacheMutex=sharing?cpuMutex:gpuMutex;
     auto& cache=sharing?cpuCache:gpuCache;
     std::unique_lock cacheLock(cacheMutex,std::defer_lock);
     std::shared_ptr<Resources> resources;
-    if(!identity.data)identity={data,bytes};
     const bool cudaBlockingWait = gpu==GpuProvider::cuda && gpuOptions.residentState
         && gpuOptions.cudaBlockingWait;
-    const Key key{data,bytes,identity.data,identity.bytes,threads,static_cast<int>(gpu),gpuOptions.residentState,
+    const Key key{data,bytes,threads,static_cast<int>(gpu),gpuOptions.residentState,
                   gpuOptions.cudaGraph,cudaBlockingWait,gpuOptions.engineCachePath,gpuOptions.cachePrefix,
                   openvino,layout,modelHop,hidden};
     // A graph session serializes inference. Give each playback backend its own
@@ -611,19 +597,16 @@ BackendFactory makeNewTcnFactory(const void* data,std::size_t bytes,bool openvin
     }
     if(!resources) {
     resources=std::make_shared<Resources>();resources->gpu=gpu!=GpuProvider::none;
-    resources->cudaGraph=(gpu==GpuProvider::cuda || gpu==GpuProvider::tensorRT) && gpuOptions.cudaGraph;
+    resources->cudaGraph=gpu==GpuProvider::cuda && gpuOptions.cudaGraph;
     // CoreML protects each native model's Predict/output-copy operation inside
     // ORT. A second whole-Run lock prevents independent partitions from pipelining.
     resources->serializeGpu=gpu==GpuProvider::coreML?false:
         gpu!=GpuProvider::cuda || !DEREVERB_CUDA_CONCURRENT_RUNS || resources->cudaGraph;
     if(resources->cudaGraph && !gpuOptions.residentState)throw std::runtime_error("CUDA Graphs require resident device I/O");
-    resources->modelOwner=identity.owner;
-    resources->modelIdentity=identity.data;resources->modelBytes=identity.bytes;
-    resources->manualCapture = resources->cudaGraph && gpu==GpuProvider::tensorRT;
-    resources->resident=gpuOptions.residentState && (gpu==GpuProvider::cuda || gpu==GpuProvider::tensorRT);
-    if(gpu==GpuProvider::tensorRT && !resources->resident)
-        throw std::runtime_error("TensorRT requires resident device I/O");
-    if(resources->resident)resources->transfers=std::make_shared<CudaTransfers>(cudaBlockingWait || gpu==GpuProvider::tensorRT);
+    resources->modelOwner=std::move(owner);
+    resources->modelIdentity=data;resources->modelBytes=bytes;
+    resources->resident=gpuOptions.residentState && gpu==GpuProvider::cuda;
+    if(resources->resident)resources->transfers=std::make_shared<CudaTransfers>(cudaBlockingWait);
 #if !defined(__APPLE__)
     if(openvino) {
 #if defined(_WIN32)
@@ -662,31 +645,11 @@ BackendFactory makeNewTcnFactory(const void* data,std::size_t bytes,bool openvin
             // files. Unsupported all-CPU partitioning is rejected after warmup.
             resources->expectedProvider=gpu==GpuProvider::cuda?"CUDAExecutionProvider":
                 gpu==GpuProvider::directML?"DmlExecutionProvider":gpu==GpuProvider::migraphX?
-                "MIGraphXExecutionProvider":gpu==GpuProvider::tensorRT?"TensorrtExecutionProvider":"CoreMLExecutionProvider";
+                "MIGraphXExecutionProvider":"CoreMLExecutionProvider";
             options.SetLogSeverityLevel(0);
             Ort::ThrowOnError(Ort::GetApi().SetSessionLogVerbosityLevel(options,1));
             Ort::ThrowOnError(Ort::GetApi().SetUserLoggingFunction(options,&Resources::log,resources.get()));
-            if(gpu==GpuProvider::tensorRT){
-                resources->tensorRt=std::make_shared<TensorRtRuntime>();
-                Ort::TensorRTProviderOptions trt;
-                std::unordered_map<std::string,std::string> settings{{"device_id","0"},{"trt_fp16_enable","0"},
-                    {"trt_int8_enable","0"},{"trt_max_workspace_size","268435456"},{"trt_builder_optimization_level","3"},
-                    {"trt_cuda_graph_enable","0"}};
-                if(!gpuOptions.engineCachePath.empty()){
-                    const auto policy=std::getenv("NVIDIA_TF32_OVERRIDE");
-                    const auto scope="ort-"+std::string(OrtGetApiBase()->GetVersionString())+"-trt-"+resources->tensorRt->version+
-                        "-"+resources->transfers->cacheKey()+(policy && std::string(policy)=="0"?"-tf32-off":"-tf32-default");
-                    const auto path=std::filesystem::u8path(gpuOptions.engineCachePath)/scope;
-                    std::filesystem::create_directories(path);
-                    settings["trt_engine_cache_enable"]="1";settings["trt_engine_cache_path"]=path.string();
-                    settings["trt_timing_cache_enable"]="1";settings["trt_timing_cache_path"]=path.string();
-                    settings["trt_engine_cache_prefix"]=gpuOptions.cachePrefix;
-                }
-                trt.Update(settings);
-                if(resources->transfers && resources->transfers->nativeStream())trt.UpdateWithValue("user_compute_stream",resources->transfers->nativeStream());
-                options.AppendExecutionProvider_TensorRT_V2(*trt);
-            }
-            if(gpu==GpuProvider::cuda || gpu==GpuProvider::tensorRT) {
+            if(gpu==GpuProvider::cuda) {
 #if defined(__linux__) && defined(DEREVERB_LINUX_CUDA_ROOT)
                 loadLocalCudaRuntime();
 #endif
@@ -698,7 +661,7 @@ BackendFactory makeNewTcnFactory(const void* data,std::size_t bytes,bool openvin
                     {"enable_cuda_graph",resources->cudaGraph && gpu==GpuProvider::cuda?"1":"0"}});
                 if(resources->transfers && resources->transfers->nativeStream())cuda.UpdateWithValue("user_compute_stream",resources->transfers->nativeStream());
                 options.AppendExecutionProvider_CUDA_V2(*cuda);
-            } else if(gpu==GpuProvider::coreML || (gpu==GpuProvider::cuda && gpuOptions.cudaGraph)) {
+            } else if(gpu==GpuProvider::coreML) {
                 std::unordered_map<std::string,std::string> settings{{"MLComputeUnits","CPUAndGPU"},
                     {"ModelFormat","MLProgram"},{"RequireStaticInputShapes","1"},{"AllowLowPrecisionAccumulationOnGPU","0"}};
 #if defined(__APPLE__)
@@ -738,8 +701,6 @@ BackendFactory makeNewTcnFactory(const void* data,std::size_t bytes,bool openvin
         if (resources->transfers && resources->transfers->nativeStream())
             resources->cudaHostAllocator = Ort::Allocator(resources->ort,
                 Ort::MemoryInfo("CudaPinned",OrtDeviceAllocator,0,OrtMemTypeCPUOutput));
-        if(gpu==GpuProvider::tensorRT && resources->cudaGraph && !resources->fullyTensorRt.load())
-            throw std::runtime_error("Manual graph replay requires all compute nodes to be fused into TensorRT");
     }
     if(gpu!=GpuProvider::none && gpu!=GpuProvider::openVino) {
         // Exercise device execution before publishing this shared session.

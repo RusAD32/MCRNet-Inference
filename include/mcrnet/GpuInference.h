@@ -8,7 +8,7 @@
 
 namespace dereverb
 {
-enum class GpuProvider { none, cuda, directML, coreML, migraphX, openVino, tensorRT };
+enum class GpuProvider { none, cuda, directML, coreML, migraphX, openVino };
 // Discovery creates no model/session and submits no GPU work.
 GpuProvider availableGpuProvider() noexcept;
 const char* gpuProviderName(GpuProvider) noexcept;
@@ -17,7 +17,7 @@ class GpuController final
 {
 public:
     struct Slot;
-    explicit GpuController(GpuProvider,std::string cacheDirectory={});
+    explicit GpuController(GpuProvider);
     ~GpuController();
     void setEnabled(bool);
     bool isRequested() const noexcept { return requested.load(); }
@@ -30,7 +30,6 @@ public:
     std::shared_ptr<Slot> add(BackendFactory);
     bool trySubmit(const std::shared_ptr<Slot>&, EnhancementBackend::HopTask, void*) noexcept;
     const GpuProvider provider;
-    const std::string cacheDirectory;
 private:
     void run();
     std::atomic<bool> requested{false}, failed{false};

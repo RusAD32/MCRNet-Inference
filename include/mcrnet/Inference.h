@@ -18,7 +18,7 @@ using GpuProvider = dereverb::GpuProvider;
 using dereverb::availableGpuProvider;
 using Factory = dereverb::BackendFactory;
 using SilenceTail = dereverb::SilenceTail;
-using GpuOptions = dereverb::TcnGpuOptions;
+using GpuOptions = dereverb::MCRNetGpuOptions;
 
 // Borrowed buffers must remain immutable and alive through engine teardown.
 // fromFile owns its bytes. Each factory creates independent channel state.

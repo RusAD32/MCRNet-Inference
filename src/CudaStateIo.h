@@ -49,31 +49,15 @@ public:
                 asyncH2D=load<AsyncH2D>("cuMemcpyHtoDAsync_v2");asyncD2H=load<AsyncD2H>("cuMemcpyDtoHAsync_v2");
                 eventCreate=load<EventCreate>("cuEventCreate");eventRecord=load<EventRecord>("cuEventRecord");
                 eventSync=load<EventSync>("cuEventSynchronize");eventDestroy=load<EventSync>("cuEventDestroy_v2");
-                beginCapture=load<BeginCapture>("cuStreamBeginCapture_v2","cuStreamBeginCapture");endCapture=load<EndCapture>("cuStreamEndCapture");
-                instantiate=load<Instantiate>("cuGraphInstantiateWithFlags");launch=load<GraphLaunch>("cuGraphLaunch");
-                destroyGraph=load<GraphDestroy>("cuGraphDestroy");destroyExecutable=load<GraphDestroy>("cuGraphExecDestroy");
                 Scope scope(*this);check(streamCreate(&stream,1));
             }
         }catch(...){if(context)release(0);close();throw;}
     }
     ~CudaTransfers(){if(stream){try{Scope scope(*this);streamDestroy(stream);}catch(...){}}if(context)release(0);close();}
-    std::string cacheKey(){
-        int version=0;char name[256]{};
-        check(load<int(DEREVERB_CUDA_CALL*)(int*)>("cuDriverGetVersion")(&version));
-        check(load<int(DEREVERB_CUDA_CALL*)(char*,int,int)>("cuDeviceGetName")(name,256,0));
-        std::string key=name;for(auto& c:key)if(!((c>='a'&&c<='z')||(c>='A'&&c<='Z')||(c>='0'&&c<='9')))c='_';
-        return key+"-driver"+std::to_string(version);
-    }
     void* nativeStream()const{return stream;}
     void drain() { if (stream) check(streamSync(stream)); }
     void* makeCompletionEvent(){if(!stream)return nullptr;void* e=nullptr;check(eventCreate(&e,1));return e;}
     void destroyEvent(void* e){if(e)eventDestroy(e);}
-    void begin(){check(beginCapture(stream,1));}
-    void* end(){void* graph=nullptr;check(endCapture(stream,&graph));return graph;}
-    void abortCapture()noexcept{void* graph=nullptr;endCapture(stream,&graph);if(graph)destroyGraph(graph);}
-    void* compileGraph(void* graph){void* executable=nullptr;const auto code=instantiate(&executable,graph,0);destroyGraph(graph);check(code);return executable;}
-    void replay(void* executable){check(launch(executable,stream));}
-    void destroyReplay(void* executable)noexcept{if(executable)destroyExecutable(executable);}
     std::unique_lock<std::mutex> lockSubmission()
     {
         std::unique_lock lock (submissionMutex, std::defer_lock);
@@ -86,8 +70,6 @@ public:
     void upload(void* dst,const void* src,size_t bytes){check(stream?asyncH2D(reinterpret_cast<uint64_t>(dst),src,bytes,stream):h2d(reinterpret_cast<uint64_t>(dst),src,bytes));}
     void download(void* dst,const void* src,size_t bytes){check(stream?asyncD2H(dst,reinterpret_cast<uint64_t>(src),bytes,stream):d2h(dst,reinterpret_cast<uint64_t>(src),bytes));}
 private:
-    using BeginCapture=int(DEREVERB_CUDA_CALL*)(void*,int);using EndCapture=int(DEREVERB_CUDA_CALL*)(void*,void**);
-    using Instantiate=int(DEREVERB_CUDA_CALL*)(void**,void*,uint64_t);using GraphLaunch=int(DEREVERB_CUDA_CALL*)(void*,void*);using GraphDestroy=int(DEREVERB_CUDA_CALL*)(void*);
     using Init=int(DEREVERB_CUDA_CALL*)(unsigned);
     using StreamCreate=int(DEREVERB_CUDA_CALL*)(void**,unsigned);using StreamDestroy=int(DEREVERB_CUDA_CALL*)(void*);
     using AsyncH2D=int(DEREVERB_CUDA_CALL*)(uint64_t,const void*,size_t,void*);using AsyncD2H=int(DEREVERB_CUDA_CALL*)(void*,uint64_t,size_t,void*);
@@ -102,20 +84,17 @@ private:
     StreamCreate streamCreate=nullptr;StreamDestroy streamDestroy=nullptr,streamSync=nullptr;void* stream=nullptr;
     AsyncH2D asyncH2D=nullptr;AsyncD2H asyncD2H=nullptr;
     EventCreate eventCreate=nullptr;EventRecord eventRecord=nullptr;EventSync eventSync=nullptr,eventDestroy=nullptr;
-    BeginCapture beginCapture=nullptr;EndCapture endCapture=nullptr;Instantiate instantiate=nullptr;GraphLaunch launch=nullptr;
-    GraphDestroy destroyGraph=nullptr,destroyExecutable=nullptr;
 #if defined(_WIN32)
     HMODULE library=nullptr;
 #else
     void* library=nullptr;
 #endif
-    template<class T>T load(const char* name,const char* fallback=nullptr){
+    template<class T>T load(const char* name){
 #if defined(_WIN32)
         auto symbol=GetProcAddress(library,name);
 #else
         auto symbol=dlsym(library,name);
 #endif
-        if(!symbol && fallback)return load<T>(fallback);
         if(!symbol)throw std::runtime_error(std::string("Missing CUDA driver function: ")+name);
         return reinterpret_cast<T>(symbol);
     }
@@ -132,11 +111,11 @@ private:
 class CudaStateIo {
 public:
     CudaStateIo(Ort::Session& s,std::shared_ptr<CudaTransfers> d,const std::vector<std::vector<int64_t>>& shapes,
-                const std::vector<std::string>& inputNames,const std::vector<std::string>& outputNames,bool graphs=false,bool manual=false,
+                const std::vector<std::string>& inputNames,const std::vector<std::string>& outputNames,bool graphs=false,
                 const std::vector<std::vector<int64_t>>& outputShapes={},
                 const std::vector<size_t>& outputPorts={},
                 size_t recurrentStart=0,size_t recurrentCount=0,size_t previewFrames=0)
-      :session(s),driver(std::move(d)),capture(manual),gpuMemory("Cuda",OrtDeviceAllocator,0,OrtMemTypeDefault),
+      :session(s),driver(std::move(d)),gpuMemory("Cuda",OrtDeviceAllocator,0,OrtMemTypeDefault),
        hostMemory("CudaPinned",OrtDeviceAllocator,0,OrtMemTypeCPUOutput),
        recurrentBegin(recurrentStart),recurrentEnd(recurrentCount?recurrentStart+recurrentCount:shapes.size()-1) {
         static std::atomic<uint64_t> ids{0};graphBase=ids.fetch_add(2);
@@ -176,7 +155,7 @@ public:
         // In the Wide graph the last three outputs shift the input queues
         // left by one frame, then append new data. SharedGraph mirrors
         // the queues on the host, so only the newest rows need to cross PCIe.
-        if(previewFrames>1 && graphs && !manual){
+        if(previewFrames>1 && graphs){
             if(shapes.size()<4)throw std::runtime_error("Missing CUDA preview queues");
             for(size_t i=shapes.size()-3;i<shapes.size();++i){
                 if(shapes[i].size()<2 || shapes[i][1]!=int64_t(previewFrames) || outputSizes[i]!=sizes[i])
@@ -191,7 +170,7 @@ public:
         for(int bank=0;bank<2;++bank){bindings[bank]=Ort::IoBinding(session);
             bankOptions[bank].SetRunLogSeverityLevel(ORT_LOGGING_LEVEL_WARNING);
             if(driver->nativeStream())bankOptions[bank].AddConfigEntry("disable_synchronize_execution_providers","1");
-            if(graphs && !manual)bankOptions[bank].AddConfigEntry("gpu_graph_id",std::to_string(graphBase+static_cast<uint64_t>(bank)).c_str());
+            if(graphs)bankOptions[bank].AddConfigEntry("gpu_graph_id",std::to_string(graphBase+static_cast<uint64_t>(bank)).c_str());
             for(size_t i=0;i<shapes.size();++i){
                 inputs[bank].push_back(Ort::Value::CreateTensor<float>(gpuMemory,gpu(bank)+offsets[i],sizes[i],shapes[i].data(),shapes[i].size()));
                 bindings[bank].BindInput(inputNames[i].c_str(),inputs[bank].back());
@@ -209,7 +188,7 @@ public:
     }
     ~CudaStateIo(){
         // Allocator buffers are released with the owning device context active.
-        try {CudaTransfers::Scope scope(*driver);for(auto& executable:graphs)driver->destroyReplay(executable);for(auto& b:bindings)b=Ort::IoBinding{nullptr};for(auto& b:inputs)b.clear();for(auto& b:outputs)b.clear();
+        try {CudaTransfers::Scope scope(*driver);for(auto& b:bindings)b=Ort::IoBinding{nullptr};for(auto& b:inputs)b.clear();for(auto& b:outputs)b.clear();
             for(auto& b:device)b=Ort::Value{nullptr};for(auto& b:host)b=Ort::Value{nullptr};driver->destroyEvent(completion);}catch(...){}
     }
     void reset(){for(int b=0;b<2;++b)std::fill_n(cpu(b),elements,0.f);dirtyFrom=0;}
@@ -235,17 +214,7 @@ public:
                     driver->upload(gpu(bank)+dirtyFrom,cpu(bank)+dirtyFrom,(elements-dirtyFrom)*sizeof(float));
             }
             dirtyFrom=elements;
-            if(capture && driver->nativeStream()){
-                if(!graphs[bank]){
-                    // Warm lazy TRT allocations using the same input bank before capture.
-                    session.Run(bankOptions[bank],bindings[bank]);driver->wait(completion);
-                    driver->begin();void* graph=nullptr;
-                    try{session.Run(bankOptions[bank],bindings[bank]);graph=driver->end();}
-                    catch(...){driver->abortCapture();throw;}
-                    graphs[bank]=driver->compileGraph(graph);
-                }
-                driver->replay(graphs[bank]);
-            } else session.Run(bankOptions[bank],bindings[bank]);
+            session.Run(bankOptions[bank],bindings[bank]);
             // The output packet includes the recurrent caches for CPU recovery and stereo forks.
             driver->download(cpu(1-bank),gpu(1-bank),downloadElements*sizeof(float));
             for(const auto& q:queues)
@@ -261,7 +230,7 @@ public:
         std::copy_n(cpu(1-bank),sizes[0],estimate);
     }
 private:
-    Ort::Session& session;std::shared_ptr<CudaTransfers> driver;bool capture=false;uint64_t graphBase=0;
+    Ort::Session& session;std::shared_ptr<CudaTransfers> driver;uint64_t graphBase=0;
     Ort::MemoryInfo gpuMemory,hostMemory;Ort::Allocator gpuAllocator{nullptr},hostAllocator{nullptr};
     std::array<Ort::Value,2> device,host;
     const size_t recurrentBegin,recurrentEnd;
@@ -272,7 +241,6 @@ private:
     std::array<std::vector<Ort::Value>,2> inputs,outputs;
     std::array<Ort::IoBinding,2> bindings{Ort::IoBinding{nullptr},Ort::IoBinding{nullptr}};
     std::array<Ort::RunOptions,2> bankOptions;
-    std::array<void*,2> graphs{};
     float* gpu(int bank){return device[bank].GetTensorMutableData<float>();}
     float* cpu(int bank){return host[bank].GetTensorMutableData<float>();}
     const float* cpu(int bank)const{return host[bank].GetTensorData<float>();}

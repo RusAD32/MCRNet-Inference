@@ -38,7 +38,7 @@ Shape shape (Variant variant)
 
 dereverb::BackendInfo timing (Variant variant)
 {
-    return dereverb::newTcnTiming (shape (variant).layout, 512);
+    return dereverb::mcrnetTiming (shape (variant).layout, 512);
 }
 
 Model::Model (Variant v, std::span<const char> data, std::string label)
@@ -62,7 +62,7 @@ Model Model::fromFile (Variant variant, const std::filesystem::path& path)
 
 Factory makeDeviceFactory (const Model& model, GpuProvider provider, int threads, SilenceTail tail, GpuOptions options)
 {
-    if (provider == GpuProvider::none || provider == GpuProvider::tensorRT)
+    if (provider == GpuProvider::none)
         throw std::invalid_argument ("Unsupported GPU provider for MCRNet");
     if (const auto* graph = std::getenv ("DEREVERB_GPU_GRAPHS"))
         options.cudaGraph = std::string_view (graph) == "1";
@@ -72,7 +72,7 @@ Factory makeDeviceFactory (const Model& model, GpuProvider provider, int threads
     const auto label = model.name + " (" + gpuProviderName (provider) + ")";
     const auto create = [&] (GpuOptions config)
     {
-        return dereverb::makeNewTcnFactory (model.onnx.data(), model.onnx.size(), false, label.c_str(), 512,
+        return dereverb::makeMCRNetFactory (model.onnx.data(), model.onnx.size(), false, label.c_str(), 512,
             hidden, threads, tail, provider, {}, std::move (config), layout);
     };
 #if defined(__linux__)
@@ -93,11 +93,10 @@ Factory makeFactory (const Model& model, Runtime runtime, int threads, SilenceTa
 {
     const auto [hidden, layout] = shape (model.variant);
     // A shared CPU model may be recompiled long after the factory is gone.
-    dereverb::TcnStreamIdentity identity{model.onnx.data(), model.onnx.size()};
-    if (sharing) identity.owner = std::make_shared<Model>(model);
-    auto cpu = dereverb::makeNewTcnFactory (model.onnx.data(), model.onnx.size(),
+    auto owner = sharing ? std::make_shared<Model> (model) : nullptr;
+    auto cpu = dereverb::makeMCRNetFactory (model.onnx.data(), model.onnx.size(),
         supportedRuntime (runtime) == Runtime::openVino, model.name.c_str(), 512, hidden,
-        threads, tail, GpuProvider::none, identity, {}, layout, std::move(sharing));
+        threads, tail, GpuProvider::none, std::move(owner), {}, layout, std::move(sharing));
     if (!gpu || gpu->provider == GpuProvider::none) return cpu;
 
     // Stereo channels run sequentially on one controller. Share the heavy
