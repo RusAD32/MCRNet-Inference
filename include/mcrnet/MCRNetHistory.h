@@ -31,12 +31,22 @@ struct CompactHistory
 
 // Large Joint's long delay lines are outside the exported one-step graph.
 // Only the requested features cross the inference boundary. Never shift the
-// entire 160-frame encoder sequence or feed synthesized audio back into it.
+// entire encoder sequence or feed synthesized audio back into it.
 class LargeHistory
 {
+public:
+#ifdef MCRNET_LARGE_PREVIEW_HOPS
+    static constexpr int preview = MCRNET_LARGE_PREVIEW_HOPS;
+#else
+    static constexpr int preview = 160;
+#endif
+    static_assert (preview == 94 || preview == 160);
+private:
     static constexpr int bands = 96, code = 32, width = 128;
     static constexpr std::array<int, 7> dilations { 1, 2, 4, 8, 16, 32, 17 };
-    static constexpr std::array<int, 4> ages { 352, 224, 152, 120 };
+    // The four historical taps are relative to the output frame. The fifth
+    // tap is the current encoder output. The dense decoder spans 160 hops.
+    static constexpr std::array<int, 4> ages { preview+192, preview+64, preview-8, preview-40 };
     struct Ring
     {
         int stride, capacity, head = 0, filled = 0;
@@ -73,7 +83,6 @@ class LargeHistory
     inline static std::atomic<uint64_t> nextRevision { 1 };
     uint64_t revision = 0, parent = 0;
 public:
-    static constexpr int preview = 160;
     LargeHistory()
     {
         rings.reserve (11);

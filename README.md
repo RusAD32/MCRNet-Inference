@@ -30,6 +30,14 @@ cmake/OpenVINOConfig.cmake. A parent CMake project can supply the existing
 targets `onnxruntime` and `openvino::runtime` instead. Set the SDK paths
 above, then link the static library.
 
+The 96-band Large graph and its history must use the same preview. The
+default remains 160 hops. Build with `-DMCRNET_LARGE_PREVIEW_HOPS=94`
+only for a matching 94-hop export. This also selects the 80-hop microphone
+comparison for the adaptive room filter. Its FIR preview stays at 48 hops.
+The host delay including one hop of buffering is 51,200 samples at 48 kHz
+for that model and 84,992 samples for the original. This setting does
+not support the 128-band V2 model.
+
 ```cmake
 add_subdirectory(path/to/MCRNet-Inference)
 target_link_libraries(my_app PRIVATE mcrnet::inference)
@@ -70,12 +78,28 @@ state and history ports. Training checkpoints cannot be loaded directly.
 | fast | 48 / 128 | 4,096 samples |
 | wide | 128 / 384 | 8,192 samples |
 | alternate | 144 / 256 | 8,192 samples |
-| large | 448 / 1,024 | 84,992 samples |
+| large, 94 hops | 448 / 1,024 | 51,200 samples |
+| large, 160 hops | 448 / 1,024 | 84,992 samples |
 
 To enable GPU switching, create a shared GpuController with
 availableGpuProvider(), pass it as the fifth argument of makeFactory and
 call setEnabled(true). Use one controller per engine. The CPU handles startup
 and device failure. The thread count controls CPU inference.
+
+For optional CPU model sharing, pass a fresh
+`std::make_shared<dereverb::CpuSharing>()` as the sixth argument of
+`makeFactory` for each engine. Reuse the same immutable model bytes across
+factories. The cache matches their address, layout, runtime and thread count.
+Separate loads from disk have separate addresses. Keep borrowed bytes alive
+through teardown of the whole group. Channels retain private state and bindings.
+
+For shared OpenVINO engines, call `sharing->markActive()` on every callback
+during playback, live input, recording, rendering and tail processing. A
+background worker checks for a second of inactivity before resizing the
+stream count. Each stream requests the configured number of CPU threads.
+Read `sharing->streams` and `sharing->resizeFailed` for diagnostics. Shared
+ONNX Runtime engines use one session per compatible group. GPU providers
+retain their existing policies.
 
 For room learning, keep a separate RoomMonitor alive for each instance.
 Call configure(variant, quality) before constructing the engine, pass its
@@ -85,7 +109,11 @@ and Alternate use eight, and Large uses 48 for its filter. Standard needs
 no extra weights. Light uses the broad blob. Full uses delay for Fast and
 both Wide variants and adaptive for Large.
 Pass the raw filter bytes as RoomWeights to the monitor and keep them alive.
-Use save() and restore() to persist the profile with a project.
+The optional `wideDelay` and `alternateDelay` spans override `delay` for
+Full mode on their respective variants. Fast Full still uses `delay`.
+Use save() and restore() to persist the profile with a project. Version
+the saved state with your model set. A matching state size alone cannot
+establish compatibility after changes to the frequency grid or a GRU.
 
 The public entry point is [Inference.h](include/mcrnet/Inference.h).
 Low-level interfaces retain their original dereverb namespace and existing

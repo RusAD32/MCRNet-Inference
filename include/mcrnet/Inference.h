@@ -38,7 +38,8 @@ dereverb::BackendInfo timing (Variant);
 // Create a fresh factory per engine. Build off the audio thread.
 // The optional controller loads GPU inference asynchronously with CPU fallback.
 Factory makeFactory (const Model&, Runtime = dereverb::defaultCpuRuntime, int threads = 1,
-                     SilenceTail = {}, std::shared_ptr<GpuController> = {});
+                     SilenceTail = {}, std::shared_ptr<GpuController> = {},
+                     std::shared_ptr<dereverb::CpuSharing> sharing = {});
 // Direct device factory for benchmarks or applications without CPU fallback.
 Factory makeDeviceFactory (const Model&, GpuProvider, int threads = 1, SilenceTail = {}, GpuOptions = {});
 }

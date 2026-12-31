@@ -13,6 +13,7 @@
 #if defined(_WIN32)
 #include "WindowsHost.h"
 #include <dxgi1_2.h>
+#include <d3d12.h>
 #else
 #include <dlfcn.h>
 #endif
@@ -46,24 +47,35 @@ bool hasCudaDevice()
     return found;
 }
 #endif
+}
 #if defined(_WIN32)
-bool hasDirectMLDevice()
+int directMLAdapterIndex() noexcept
 {
+    // ORT expects the original DXGI ordinal, including skipped adapters.
+    // Probe with a null output so discovery does not create a device.
+    const auto library=LoadLibraryExW(L"d3d12.dll",nullptr,LOAD_LIBRARY_SEARCH_SYSTEM32);
+    if(!library)return -1;
+    const auto probe=reinterpret_cast<decltype(&D3D12CreateDevice)>(GetProcAddress(library,"D3D12CreateDevice"));
     IDXGIFactory1* factory=nullptr;
-    if(FAILED(CreateDXGIFactory1(__uuidof(IDXGIFactory1),reinterpret_cast<void**>(&factory))))return false;
-    bool found=false;
-    for(UINT index=0;!found;++index)
+    int found=-1;
+    if(probe && SUCCEEDED(CreateDXGIFactory1(IID_PPV_ARGS(&factory))))
     {
-        IDXGIAdapter1* adapter=nullptr;
-        if(factory->EnumAdapters1(index,&adapter)!=S_OK)break;
-        DXGI_ADAPTER_DESC1 description{};
-        if(SUCCEEDED(adapter->GetDesc1(&description)))found=(description.Flags&DXGI_ADAPTER_FLAG_SOFTWARE)==0;
-        adapter->Release();
+        for(UINT index=0;found<0;++index)
+        {
+            IDXGIAdapter1* adapter=nullptr;
+            if(factory->EnumAdapters1(index,&adapter)!=S_OK)break;
+            DXGI_ADAPTER_DESC1 description{};
+            if(SUCCEEDED(adapter->GetDesc1(&description)) && !(description.Flags&DXGI_ADAPTER_FLAG_SOFTWARE)
+                && SUCCEEDED(probe(adapter,D3D_FEATURE_LEVEL_11_0,__uuidof(ID3D12Device),nullptr)))
+                found=static_cast<int>(index);
+            adapter->Release();
+        }
+        factory->Release();
     }
-    factory->Release();return found;
+    FreeLibrary(library);
+    return found;
 }
 #endif
-}
 GpuProvider availableGpuProvider() noexcept
 {
     try
@@ -82,7 +94,7 @@ GpuProvider availableGpuProvider() noexcept
         }
 #endif
 #if defined(_WIN32)
-        if(has("DmlExecutionProvider") && hasDirectMLDevice())return GpuProvider::directML;
+        if(has("DmlExecutionProvider") && directMLAdapterIndex()>=0)return GpuProvider::directML;
 #elif defined(__APPLE__)
         if(has("CoreMLExecutionProvider"))return GpuProvider::coreML;
 #endif
@@ -139,7 +151,7 @@ void GpuController::setEnabled(bool enabled)
 {
     {const std::lock_guard lock(mutex);
         if(enabled && provider==GpuProvider::none)return;
-        if(enabled && failed.exchange(false))
+        if(failed.exchange(false))
             for(auto& weak:slots)if(auto slot=weak.lock())if(slot->state.load()==3)slot->state.store(0);
         requested.store(enabled);error.clear();
         if(enabled && !loader.joinable())
@@ -192,7 +204,9 @@ std::string GpuController::status() const
 }
 void GpuController::fail(const std::string& message)
 {
-    const std::lock_guard lock(mutex);error=message;failed.store(true);requested.store(false);
+    const std::lock_guard lock(mutex);
+    if(!requested.load())return; // e.g. a failed last hop while fading back to CPU
+    error=message;requested.store(false);failed.store(true);
 }
 bool GpuController::trySubmit(const std::shared_ptr<Slot>& slot, EnhancementBackend::HopTask task, void* context) noexcept
 {
@@ -227,6 +241,20 @@ void GpuController::run()
             if(slot->state.load()==0){pending=std::move(slot);break;}
         if(!pending){idle=true;wake.wait(lock);idle=false;continue;}
         pending->state.store(1);lock.unlock();
+        auto loadFailed=[&](const char* reason)
+        {
+            // Compilation can outlive the stream that requested it. Release
+            // our reference first so an old model cannot disable its successor.
+            std::weak_ptr<Slot> target=pending;
+            pending.reset();
+            const std::lock_guard guard(mutex);
+            if(auto live=target.lock())
+            {
+                if(!requested.load() || stopping){live->state.store(0);return;}
+                live->state.store(3);
+                error=reason;requested.store(false);failed.store(true);
+            }
+        };
         try
         {
             auto backend=pending->factory();
@@ -235,8 +263,8 @@ void GpuController::run()
             for(int i=0;i<12;++i)backend->processHop(input.data(),output.data());
             backend->reset();pending->backend=std::move(backend);pending->state.store(2);
         }
-        catch(const std::exception& e){pending->state.store(3);fail(e.what());}
-        catch(...){pending->state.store(3);fail("Device initialization failed");}
+        catch(const std::exception& e){loadFailed(e.what());}
+        catch(...){loadFailed("Device initialization failed");}
         lock.lock();
     }
 }

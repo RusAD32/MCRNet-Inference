@@ -7,6 +7,8 @@
 
 namespace dereverb
 {
+int directMLAdapterIndex() noexcept;
+
 inline bool isRunningUnderWine() noexcept
 {
     const auto ntdll = GetModuleHandleW (L"ntdll.dll");

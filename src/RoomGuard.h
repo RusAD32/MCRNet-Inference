@@ -1,6 +1,7 @@
 #pragma once
 
 #include "RealFFT.h"
+#include "MCRNetHistory.h"
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -10,14 +11,17 @@
 
 namespace dereverb
 {
-// Large has 160 hops of preview. Use an independent microphone comparison
-// inside that budget to fade a stale estimate when the acoustic space changes.
+// Compare the microphone within Large's preview budget to fade a stale
+// estimate when the acoustic space changes.
 // It only scales the *difference* between corrected and original neural output.
 class MicrophoneCheck
 {
     static constexpr int hop = 512, span = 16, stride = 4, fftSize = span * hop;
     static constexpr int lower = 25, upper = 2048, width = upper - lower; // 150 Hz .. 12 kHz
-    static constexpr int reference = 376, future = 144, period = 16, radius = 20;
+    static constexpr bool shortPreview = LargeHistory::preview == 94;
+    static constexpr int reference = 376, future = shortPreview ? 80 : 144, period = 16, radius = 20;
+    static constexpr int pastRows = (reference - future - span) / stride + 1;
+    static_assert (future + 12 < LargeHistory::preview + 5);
     static constexpr int frames = (reference + future + period) / stride;
     using Feature = std::array<float, width>;
     struct Row { Feature power {}; float level = 0.f; };
@@ -36,6 +40,7 @@ class MicrophoneCheck
         std::array<float, 64> confidence {};
         float stable = 1.f;
         int hold = 0;
+        bool weak = false;
     } s;
     RealFFT fft { fftSize };
     std::array<float, fftSize> window {}, time {};
@@ -109,9 +114,19 @@ class MicrophoneCheck
             yy += b.detail[i] * b.detail[i];
         }
         const float q = std::min (a.peak, b.peak) < 1.e-12f ? -1.f : float (xy / (std::sqrt (xx*yy) + 1.e-18));
-        auto target = q < -.98f ? s.stable : std::clamp ((q - .2f) / .2f, 0.f, 1.f);
-        if (target == 0) s.hold = 9;
+        // Short windows have lower correlation even within a fixed room.
+        // Tolerate a single marginal reading, but keep the veto in effect
+        // for persistent weakness and until three clear decisions follow.
+        constexpr float floor = shortPreview ? .12f : .2f;
+        auto target = q < -.98f ? s.stable : std::clamp ((q - floor) / floor, 0.f, 1.f);
+        const bool weak = shortPreview && q >= -.98f && q <= .2f;
+        if (target == 0 || (weak && (s.hold > 0 || s.weak)))
+        {
+            s.hold = shortPreview ? 3 : 9;
+            target = 0.f;
+        }
         else if (s.hold > 0) { --s.hold; target = 0; }
+        s.weak = weak;
         for (int j = 0; j < period; ++j)
             s.confidence[(s.target+j) % s.confidence.size()] = s.stable + std::min (1.f, j / 8.f) * (target - s.stable);
         s.stable = target;
@@ -136,6 +151,7 @@ public:
         s.target = -1;
         s.stable = 1;
         s.hold = 0;
+        s.weak = false;
         s.confidence.fill (1);
     }
     void copyFrom (const MicrophoneCheck& other) noexcept { s = other.s; }
@@ -147,7 +163,7 @@ public:
         const auto i = s.received - future;
         if (i < reference) return;
         // Spread the logarithms over eleven hops. Even the last step uses
-        // only samples from [i-376,i-144) and [i,i+144).
+        // only samples from [target-376,target-future) and [target,target+future).
         const auto step = (i - reference) % period;
         if (step == 0)
         {
@@ -157,7 +173,7 @@ public:
         }
         if (step < 11)
         {
-            accumulate (s.stats[0], 5);
+            accumulate (s.stats[0], (pastRows + 10) / 11);
             accumulate (s.stats[1], 3);
         }
         if (step == 11) finish (s.stats[0]);
@@ -165,7 +181,7 @@ public:
     }
     float confidence() const noexcept
     {
-        const auto out = s.received - 1 - 160 - 5;
+        const auto out = s.received - 1 - LargeHistory::preview - 5;
         return out < reference ? 1.f : s.confidence[out % s.confidence.size()];
     }
 };

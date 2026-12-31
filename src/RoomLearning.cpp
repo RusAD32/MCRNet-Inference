@@ -1,4 +1,5 @@
 #include "RoomLearning.h"
+#include "MCRNetHistory.h"
 #include "RoomEstimator.h"
 #include "RoomGuard.h"
 #include <bitset>
@@ -15,7 +16,7 @@ namespace dereverb
 namespace
 {
 using Complex = RealFFT::Complex;
-constexpr int hop = 512, windowSize = 3072, bins = windowSize / 2 + 1, maxPreview = 160;
+constexpr int hop = 512, windowSize = 3072, bins = windowSize / 2 + 1, maxPreview = LargeHistory::preview;
 constexpr int overlap = windowSize / hop - 1;
 constexpr int historyHops = 375, refresh = 96, check = 24, margin = 20, fade = 19;
 constexpr int historySamples = historyHops * hop, checkSamples = 72000;
@@ -33,13 +34,18 @@ struct Geometry
     const bool large = model == RoomModel::large;
     const bool learned = quality != RoomQuality::standard;
     const int band = 96 * (compact ? 48 : large ? 448 : model == RoomModel::alternate ? 144 : 128);
-    const int lookahead = compact ? 2 : large ? 160 : 8;
+    const int lookahead = compact ? 2 : large ? maxPreview : 8;
     const int support = large ? 48 : lookahead;
     const int future = support * hop;
     const int taps = future + past + 1;
     const int parts = (taps + hop - 1) / hop;
     const int extra = (large || compact) ? 0 : 2; // backend padding after a complete synthesis hop
-    const float phase = learned ? .78f : .67f;
+    // Use the short-preview calibration only on the tested combinations.
+    const bool wideFull = (model == RoomModel::wide || model == RoomModel::alternate)
+                       && quality == RoomQuality::full;
+    const bool fastLight = compact && quality == RoomQuality::light;
+    const bool calibrated = wideFull || fastLight;
+    const float phase = wideFull ? .90f : fastLight ? .84f : learned ? .78f : .67f;
     const float magnitude = learned ? (large ? .22f : .11f) : 0.f;
     RoomEstimator::Kind kind() const noexcept
     {
@@ -495,7 +501,9 @@ struct RoomMonitor::Store
         bool frozen() const noexcept { return (flags & lockBit) != 0; }
     };
     static_assert (std::atomic<Profile>::is_always_lock_free);
-    std::atomic<Profile> current {};
+    // Clang with libstdc++ 16 can reject atomic's constrained default
+    // constructor while the enclosing Store is still incomplete.
+    std::atomic<Profile> current { Profile { 0, 0 } };
     std::atomic<int> selected { 0 };
     std::atomic<bool> newProfile { false };
     using Bank = std::array<std::array<std::vector<float>, 2>, configs>;
@@ -720,7 +728,7 @@ struct RoomLearning::Impl : Geometry
 {
     Impl (RoomMonitor* view, int index)
         : Geometry (view->store->selected.load()), monitor (index == 0 ? view : nullptr),
-          shared (*view), channel (index), worker (*this, view->weights), guard (learned && large) {}
+          shared (*view), channel (index), worker (*this, view->weights.forModel (model)), guard (learned && large) {}
     RoomMonitor* monitor;
     RoomMonitor& shared;
     const int channel;
@@ -837,8 +845,8 @@ struct RoomLearning::Impl : Geometry
         const auto elapsed = s.inputFrame - s.start;
         if (elapsed >= historyHops && (elapsed - historyHops) % refresh == 0) s.hasBands = false;
         // Large's correction uses 48 hops of future microphone input while
-        // its neural prediction trails by 160. Tap the original samples 112
-        // hops back. Fast and Wide use all their available preview.
+        // the neural prediction trails by 94 or 160. Delay the microphone
+        // by the difference. Fast and Wide use all their available preview.
         if (learned) guard.observe (input);
         const int length = lookahead + overlap + 1;
         s.raw = (s.raw + 1) % length;
@@ -987,6 +995,13 @@ struct RoomLearning::Impl : Geometry
         const auto fit = yz / std::max (1.e-12, std::sqrt (yy * zz));
         const auto mic = xy / std::max (1.e-12, std::sqrt (xx * yy));
         const auto change = std::sqrt (dd / std::max (1.e-12, xx));
+        if (calibrated)
+        {
+            // Permit more correction when the neural estimate still closely
+            // resembles the microphone. Keep the independent room trust gate.
+            const double tolerance = wideFull ? 1.40 : .56;
+            return unit ((change - .04) / .18) * unit (fit / .12) * unit (1. + (fit - mic) / tolerance);
+        }
         if (learned)
             return unit ((change - .08) / .25) * unit ((fit - .02) / .20) * unit (1. + (fit - mic) / .28);
         return unit ((change - .08) / .25) * unit ((fit - .10) / .40) * unit (1. + (fit - mic) / .14);
@@ -1046,7 +1061,9 @@ struct RoomLearning::Impl : Geometry
         const float rms = float (std::sqrt (total / bins));
         constexpr float decay = 0.99263369528f; // 0.5 ^ (512 / 48000)
         s.peak = std::max ({ 1.e-10f, rms, s.peak * decay });
-        const float activity = phase * unit ((rms / s.peak - .0630957f) / (.2511886f - .0630957f));
+        const float threshold = calibrated ? .04f : .0630957f;
+        const float width = calibrated ? .14f : (.2511886f - .0630957f);
+        const float activity = phase * unit ((rms / s.peak - threshold) / width);
         const float blend = s.incoming().active ? unit (double (frame - s.transition) / fade) : 0.f;
         add (s.oldProfile(), 1 - blend, activity, y, window, fft);
         add (s.incoming(), blend, activity, y, window, fft);

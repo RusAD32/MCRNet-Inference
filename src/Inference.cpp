@@ -89,12 +89,15 @@ Factory makeDeviceFactory (const Model& model, GpuProvider provider, int threads
 }
 
 Factory makeFactory (const Model& model, Runtime runtime, int threads, SilenceTail tail,
-                     std::shared_ptr<GpuController> gpu)
+                     std::shared_ptr<GpuController> gpu, std::shared_ptr<dereverb::CpuSharing> sharing)
 {
     const auto [hidden, layout] = shape (model.variant);
+    // A shared CPU model may be recompiled long after the factory is gone.
+    dereverb::TcnStreamIdentity identity{model.onnx.data(), model.onnx.size()};
+    if (sharing) identity.owner = std::make_shared<Model>(model);
     auto cpu = dereverb::makeNewTcnFactory (model.onnx.data(), model.onnx.size(),
         supportedRuntime (runtime) == Runtime::openVino, model.name.c_str(), 512, hidden,
-        threads, tail, GpuProvider::none, {}, {}, layout);
+        threads, tail, GpuProvider::none, identity, {}, layout, std::move(sharing));
     if (!gpu || gpu->provider == GpuProvider::none) return cpu;
 
     // Stereo channels run sequentially on one controller. Share the heavy

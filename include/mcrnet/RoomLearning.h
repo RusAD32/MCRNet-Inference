@@ -18,6 +18,17 @@ enum class RoomQuality { standard = 0, light = 1, full = 2 };
 struct RoomWeights
 {
     std::span<const char> broad, delay, adaptive;
+    // Optional Full estimators trained for the two Wide backbones. Keep the
+    // shared delay estimator for Fast and for callers with the original set.
+    std::span<const char> wideDelay {}, alternateDelay {};
+
+    RoomWeights forModel (RoomModel model) const noexcept
+    {
+        auto result = *this;
+        if (model == RoomModel::wide && ! wideDelay.empty()) result.delay = wideDelay;
+        if (model == RoomModel::alternate && ! alternateDelay.empty()) result.delay = alternateDelay;
+        return result;
+    }
 };
 
 // The last reliable setup survives transport resets and travels with the
@@ -69,7 +80,7 @@ public:
     bool captureDue() const noexcept;
     void captureBands (const float*, const float*) noexcept;
     // Called after inference, before inverse FFT/overlap-add. Wet is the
-    // interleaved spectrum at input time. The estimate trails by 2, 8 or 160 hops.
+    // interleaved spectrum at input time. The estimate trails by 2, 8, 94 or 160 hops.
     void processFrame (const float* wet, RealFFT::Complex* estimate, const float* window,
                        RealFFT& fft) noexcept;
     // Once per completed output hop, after any device crossfade.

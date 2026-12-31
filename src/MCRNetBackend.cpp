@@ -13,6 +13,11 @@
 #include <onnxruntime_cxx_api.h>
 #if !defined(__APPLE__)
 #include <openvino/openvino.hpp>
+#include "OpenVinoPool.h"
+#include <openvino/op/constant.hpp>
+#include <openvino/op/matmul.hpp>
+#include <openvino/op/gather.hpp>
+#include <openvino/op/slice.hpp>
 #endif
 #include <algorithm>
 #include <array>
@@ -37,7 +42,7 @@
 #include <sys/utsname.h>
 #endif
 #if defined(_WIN32)
-#include <windows.h>
+#include "WindowsHost.h"
 #endif
 
 #ifndef DEREVERB_CUDA_CONCURRENT_RUNS
@@ -169,6 +174,7 @@ private:
 };
 struct Resources {
     std::mutex inferenceMutex;
+    std::shared_ptr<const void> modelOwner;
     bool gpu=false;
     bool serializeGpu=true;
     bool resident=false;
@@ -198,6 +204,7 @@ struct Resources {
     Ort::Session ort{nullptr};
 #if !defined(__APPLE__)
     ov::CompiledModel ovModel;
+    std::unique_ptr<OpenVinoPool> pool;
 #endif
 
     std::unique_ptr<SharedGraph> sharedGraph;
@@ -230,7 +237,8 @@ int previewSamples(SpectrumLayout layout, int modelHop) {
 class Backend final : public EnhancementBackend {
 public:
     Backend(std::shared_ptr<Resources> shared, bool useOv, int internalHop, int hidden,
-            std::string label, SilenceTail tail, SpectrumLayout layout)
+            std::string label, SilenceTail tail, SpectrumLayout layout,
+            [[maybe_unused]] std::shared_ptr<CpuSharing> sharing={})
       : resources(std::move(shared)), openvino(useOv), modelHop(internalHop), name(std::move(label)),
         silenceTail(std::move(tail)), compact(layout==SpectrumLayout::compactPreview),
         large(layout==SpectrumLayout::largeJoint),
@@ -299,21 +307,32 @@ public:
         const auto outData=[&](int bank,int i){return i?cache[1-bank][ports[i]-1].data():outputSpectrum.data();};
 #if !defined(__APPLE__)
         if(openvino) {
-            if(resources->ovModel.inputs().size()!=shapes.size() || resources->ovModel.outputs().size()!=resultShapes.size())
-                throw std::runtime_error("Unexpected OpenVINO model state count");
-            for(int b=0;b<2;++b) {
-                auto& req=requests[b];
-                req=resources->ovModel.create_infer_request();
-                const auto bind=[&](const std::string& port,const Shape& shape,float* ptr,bool output) {
-                    const ov::Shape dims(shape.begin(),shape.end());
-                    const auto value=output?resources->ovModel.output(port):resources->ovModel.input(port);
-                    if(value.get_shape()!=dims || value.get_element_type()!=ov::element::f32)
-                        throw std::runtime_error("OpenVINO tensor mismatch: "+port);
-                    req.set_tensor(port,ov::Tensor(ov::element::f32,dims,ptr));
-                };
-                for(int i=0;i<=slots;++i)bind(inNames[i],shapes[i],inData(b,i),false);
-                for(int i=0;i<outputs;++i)bind(outNames[i],resultShapes[i],outData(b,i),true);
-            }
+            // Retain only immutable port descriptors, never references to
+            // constructor locals. The tensor storage lives in this channel.
+            struct Port { std::string name; ov::Shape dims; float* data[2]; bool output; };
+            std::vector<Port> desc;
+            for(int i=0;i<=slots;++i)
+                desc.push_back({inNames[i],ov::Shape(shapes[i].begin(),shapes[i].end()),{inData(0,i),inData(1,i)},false});
+            for(int i=0;i<outputs;++i)
+                desc.push_back({outNames[i],ov::Shape(resultShapes[i].begin(),resultShapes[i].end()),{outData(0,i),outData(1,i)},true});
+            auto bind=[desc=std::move(desc),ins=shapes.size(),outs=resultShapes.size()](ov::CompiledModel& model) {
+                if(model.inputs().size()!=ins || model.outputs().size()!=outs)
+                    throw std::runtime_error("Unexpected OpenVINO model state count");
+                std::array<ov::InferRequest,2> pair;
+                for(int b=0;b<2;++b) {
+                    pair[b]=model.create_infer_request();
+                    for(const auto& port:desc) {
+                        const auto value=port.output?model.output(port.name):model.input(port.name);
+                        if(value.get_shape()!=port.dims || value.get_element_type()!=ov::element::f32)
+                            throw std::runtime_error("OpenVINO tensor mismatch: "+port.name);
+                        pair[b].set_tensor(port.name,ov::Tensor(ov::element::f32,port.dims,port.data[b]));
+                    }
+                }
+                return pair;
+            };
+            if(resources->pool)
+                pooled=std::make_unique<OpenVinoPool::Channel>(*resources->pool,std::move(sharing),std::move(bind));
+            else requests=bind(resources->ovModel);
         } else
 #endif
         {
@@ -453,7 +472,8 @@ private:
         if(largeHistory && !graph)largeHistory->prepare(write);
 #if !defined(__APPLE__)
         if(openvino) {
-            requests[bank].infer();
+            if(pooled) pooled->infer(bank);
+            else requests[bank].infer();
         } else
 #endif
         {
@@ -513,6 +533,10 @@ private:
     inline static std::atomic<uint64_t> nextRevision{1};
     uint64_t streamRevision=0;
     std::unique_ptr<CudaStateIo> cudaIo;
+#if !defined(__APPLE__)
+    // Unregister before destroying buffers referenced by the request banks.
+    std::unique_ptr<OpenVinoPool::Channel> pooled;
+#endif
 };
 }
 BackendInfo newTcnTiming(SpectrumLayout layout,int modelHop) {
@@ -526,26 +550,55 @@ BackendInfo newTcnTiming(SpectrumLayout layout,int modelHop) {
     if(preview && !compact) info.resamplingPhaseReference=11*externalHop;
     return info;
 }
+#if !defined(__APPLE__)
+// OpenVINO 2026.4 merges adjacent cache slices into a VariadicSplit.
+// Its GPU ReduceFCDimensions pass then asks that multi-output node for
+// a default output and throws. Use the equivalent single-index Gather
+// for the oldest frame so this projection keeps a single-output input.
+static void gatherProjectionFrame(const std::shared_ptr<ov::Model>& graph)
+{
+    using namespace ov::op;
+    for(const auto& op:graph->get_ordered_ops())
+    {
+        const auto mm=ov::as_type_ptr<v0::MatMul>(op);
+        if(!mm)continue;
+        const auto slice=ov::as_type_ptr<v8::Slice>(mm->input_value(0).get_node_shared_ptr());
+        if(!slice || slice->get_input_size()!=5)continue;
+        const auto isScalar=[&](size_t i,int64_t value){
+            const auto c=ov::as_type_ptr<v0::Constant>(slice->input_value(i).get_node_shared_ptr());
+            return c && c->get_shape()==ov::Shape{1} && c->cast_vector<int64_t>()[0]==value;
+        };
+        if(!isScalar(1,0) || !isScalar(2,1) || !isScalar(3,1) || !isScalar(4,1))continue;
+        auto frame=std::make_shared<v8::Gather>(slice->input_value(0),slice->input_value(1),slice->input_value(4));
+        slice->output(0).replace(frame->output(0));
+    }
+}
+#endif
+
 BackendFactory makeNewTcnFactory(const void* data,std::size_t bytes,bool openvino,
-                                      const char* label,int modelHop,int hidden,int threads,SilenceTail tail,GpuProvider gpu,TcnStreamIdentity identity,TcnGpuOptions gpuOptions,SpectrumLayout layout) {
+                                      const char* label,int modelHop,int hidden,int threads,SilenceTail tail,GpuProvider gpu,TcnStreamIdentity identity,TcnGpuOptions gpuOptions,SpectrumLayout layout,std::shared_ptr<CpuSharing> sharing) {
     if(threads==0)threads=defaultInferenceThreads();
     if(threads<1)throw std::runtime_error("Invalid TCN thread count");
     if(gpu!=GpuProvider::none)openvino=gpu==GpuProvider::openVino;
+    if(gpu!=GpuProvider::none)sharing.reset();
     // Embedded model identity + configuration. Weak entries release VRAM when
     // the last instance is destroyed. Stream buffers never enter this cache.
-    using Key=std::tuple<const void*,std::size_t,const void*,std::size_t,int,int,bool,bool,bool,std::string,std::string>;
-    static std::mutex cacheMutex;
-    static std::map<Key,std::weak_ptr<Resources>> cache;
+    using Key=std::tuple<const void*,std::size_t,const void*,std::size_t,int,int,bool,bool,bool,std::string,std::string,bool,SpectrumLayout,int,int>;
+    static std::mutex gpuMutex,cpuMutex;
+    static std::map<Key,std::weak_ptr<Resources>> gpuCache,cpuCache;
+    auto& cacheMutex=sharing?cpuMutex:gpuMutex;
+    auto& cache=sharing?cpuCache:gpuCache;
     std::unique_lock cacheLock(cacheMutex,std::defer_lock);
     std::shared_ptr<Resources> resources;
     if(!identity.data)identity={data,bytes};
     const bool cudaBlockingWait = gpu==GpuProvider::cuda && gpuOptions.residentState
         && gpuOptions.cudaBlockingWait;
     const Key key{data,bytes,identity.data,identity.bytes,threads,static_cast<int>(gpu),gpuOptions.residentState,
-                  gpuOptions.cudaGraph,cudaBlockingWait,gpuOptions.engineCachePath,gpuOptions.cachePrefix};
+                  gpuOptions.cudaGraph,cudaBlockingWait,gpuOptions.engineCachePath,gpuOptions.cachePrefix,
+                  openvino,layout,modelHop,hidden};
     // A graph session serializes inference. Give each playback backend its own
     // submission stream so independent stereo tracks can overlap on the GPU.
-    const bool shareSession=gpu!=GpuProvider::none && !(gpu==GpuProvider::cuda && gpuOptions.cudaGraph) && (gpu!=GpuProvider::coreML || gpuOptions.shareCoreMLSession);
+    const bool shareSession=sharing || (gpu!=GpuProvider::none && !(gpu==GpuProvider::cuda && gpuOptions.cudaGraph) && (gpu!=GpuProvider::coreML || gpuOptions.shareCoreMLSession));
     if(shareSession) {
         cacheLock.lock();
         for(auto i=cache.begin();i!=cache.end();)if(i->second.expired())i=cache.erase(i);else ++i;
@@ -564,6 +617,7 @@ BackendFactory makeNewTcnFactory(const void* data,std::size_t bytes,bool openvin
     resources->serializeGpu=gpu==GpuProvider::coreML?false:
         gpu!=GpuProvider::cuda || !DEREVERB_CUDA_CONCURRENT_RUNS || resources->cudaGraph;
     if(resources->cudaGraph && !gpuOptions.residentState)throw std::runtime_error("CUDA Graphs require resident device I/O");
+    resources->modelOwner=identity.owner;
     resources->modelIdentity=identity.data;resources->modelBytes=identity.bytes;
     resources->manualCapture = resources->cudaGraph && gpu==GpuProvider::tensorRT;
     resources->resident=gpuOptions.residentState && (gpu==GpuProvider::cuda || gpu==GpuProvider::tensorRT);
@@ -577,13 +631,26 @@ BackendFactory makeNewTcnFactory(const void* data,std::size_t bytes,bool openvin
 #else
         auto& core=ovCore();
 #endif
-        auto graph=core.read_model(std::string(static_cast<const char*>(data),bytes),ov::Tensor{});
+        auto read=[&core,data,bytes] { return core.read_model(std::string(static_cast<const char*>(data),bytes),ov::Tensor{}); };
         if(gpu==GpuProvider::openVino)
+        {
+            auto graph=read();
+            gatherProjectionFrame(graph);
             resources->ovModel=core.compile_model(graph,"GPU",ov::hint::performance_mode(ov::hint::PerformanceMode::LATENCY),
                 ov::num_streams(1),ov::hint::inference_precision(ov::element::f32));
-        else resources->ovModel=core.compile_model(graph,"CPU",ov::hint::performance_mode(ov::hint::PerformanceMode::LATENCY),
-            ov::num_streams(1),ov::inference_num_threads(threads),ov::hint::inference_precision(ov::element::f32),
-            ov::hint::enable_cpu_pinning(false));
+        }
+        else {
+            auto build=[&core,read,threads](int streams) {
+                return core.compile_model(read(),"CPU",ov::hint::performance_mode(ov::hint::PerformanceMode::LATENCY),
+                    ov::num_streams(streams),ov::inference_num_threads(threads*streams),
+                    ov::hint::inference_precision(ov::element::f32),ov::hint::enable_cpu_pinning(false));
+            };
+            resources->ovModel=build(1);
+            if(sharing) {
+                const int limit=std::max(1,int(std::thread::hardware_concurrency())/threads);
+                resources->pool=std::make_unique<OpenVinoPool>(resources->ovModel,limit,std::move(build));
+            }
+        }
     } else
 #endif
     {
@@ -659,7 +726,9 @@ BackendFactory makeNewTcnFactory(const void* data,std::size_t bytes,bool openvin
                 using Append=OrtStatus*(ORT_API_CALL*)(OrtSessionOptions*,int);
                 auto append=reinterpret_cast<Append>(GetProcAddress(runtime,"OrtSessionOptionsAppendExecutionProvider_DML"));
                 if(!append)throw std::runtime_error("ONNX Runtime does not export the DirectML provider");
-                Ort::ThrowOnError(append(options,0));
+                const int adapter=directMLAdapterIndex();
+                if(adapter<0)throw std::runtime_error("No hardware DirectX 12 adapter available");
+                Ort::ThrowOnError(append(options,adapter));
 #else
                 throw std::runtime_error("DirectML requires Windows");
 #endif
@@ -681,11 +750,12 @@ BackendFactory makeNewTcnFactory(const void* data,std::size_t bytes,bool openvin
     }
     if(shareSession)cache[key]=resources;
     }
+    if(sharing)sharing->session=resources;
     auto backendLabel = std::string(label);
     if (resources->sharedGraph) backendLabel += " - CUDA graph";
     if (cudaBlockingWait) backendLabel += " - blocking waits";
-    return [resources,openvino,modelHop,hidden,layout,label=std::move(backendLabel),tail=std::move(tail)] {
-        return std::make_unique<Backend>(resources,openvino,modelHop,hidden,label,tail,layout);
+    return [resources,sharing,openvino,modelHop,hidden,layout,label=std::move(backendLabel),tail=std::move(tail)] {
+        return std::make_unique<Backend>(resources,openvino,modelHop,hidden,label,tail,layout,sharing);
     };
 }
 }
