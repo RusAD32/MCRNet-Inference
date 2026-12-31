@@ -124,6 +124,9 @@ both Wide variants and adaptive for Large.
 Pass the raw filter bytes as RoomWeights to the monitor and keep them alive.
 The optional `wideDelay` and `alternateDelay` spans override `delay` for
 Full mode on their respective variants. Fast Full still uses `delay`.
+The progress display counts input hops at or above −90 dBFS RMS. Short
+pauses hold the percentage. Four seconds of silence return an unfinished
+meter to zero. This display does not control the filter's fit schedule.
 Use save() and restore() to persist the profile with a project. Version
 the saved state with your model set. A matching state size alone cannot
 establish compatibility after changes to the frequency grid or a GRU.

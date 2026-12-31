@@ -37,7 +37,7 @@ struct RoomMonitor
 {
     explicit RoomMonitor (RoomWeights = {});
     ~RoomMonitor();
-    std::atomic<int> progress { 0 }; // 0..99 collecting, 100 applied
+    std::atomic<int> progress { 0 }; // 0 waiting, 1..99 collecting, -1 more audio needed, 100 applied
     std::atomic<uint64_t> missedFits { 0 };
     // Called at preparation. A stored setup only applies to its original
     // model and filter, even if a different layout has the same output delay.

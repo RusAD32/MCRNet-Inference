@@ -1,5 +1,6 @@
 #include <mcrnet/Inference.h>
 #include <mcrnet/MCRNetHistory.h>
+#include <mcrnet/RoomLearning.h>
 #include <array>
 #include <cmath>
 #include <thread>
@@ -15,6 +16,37 @@ void check (bool ok, const char* message)
 }
 
 using V = mcrnet::Variant;
+void testRoomProgress()
+{
+    using namespace dereverb;
+    RealFFT fft (3072);
+    std::array<float, 512> input {};
+    for (auto model : { RoomModel::fast, RoomModel::wide, RoomModel::alternate, RoomModel::large })
+    {
+        RoomMonitor monitor;
+        monitor.configure (model, RoomQuality::standard);
+        RoomLearning room (&monitor, 0);
+        const auto play = [&] (float value, int hops)
+        {
+            input.fill (value);
+            for (int i = 0; i < hops; ++i)
+            {
+                room.beginHop (input.data(), true, false, true, true);
+                room.processFrame (nullptr, nullptr, nullptr, fft);
+            }
+            return monitor.progress.load();
+        };
+        check (play (0, 620) == 0 && play (1.e-6f, 130) == 0, "Startup silence counted as room audio");
+        const int first = play (0.03f, 95);
+        check (first > 0 && first < 30, "First sound inherited silent progress");
+        check (play (0, 150) == first, "Progress advanced during a pause");
+        check (play (0.01f, 95) > first, "Learning did not resume");
+        check (play (0, 380) == 0, "Expired input remained in the progress display");
+        room.reset();
+        check (play (0, 100) == 0, "Learning advanced after a silent restart");
+    }
+}
+
 void testLargeHistory()
 {
     using dereverb::LargeHistory;
@@ -146,6 +178,7 @@ int main (int argc, char** argv)
         catch (const std::invalid_argument&) { rejected = true; }
         check (rejected, "Accepted empty model");
         testLargeHistory();
+        testRoomProgress();
         const std::array variants { V::fast, V::wide, V::alternate, V::large };
         const std::array expected { 4096, 8192, 8192, dereverb::LargeHistory::preview == 94 ? 51200 : 84992 };
         for (size_t i = 0; i < variants.size(); ++i)

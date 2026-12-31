@@ -20,6 +20,7 @@ constexpr int hop = 512, windowSize = 3072, bins = windowSize / 2 + 1, maxPrevie
 constexpr int overlap = windowSize / hop - 1;
 constexpr int historyHops = 375, refresh = 96, check = 24, margin = 20, fade = 19;
 constexpr int historySamples = historyHops * hop, checkSamples = 72000;
+constexpr double minimumInputPower = 1.e-9; // -90 dBFS RMS
 constexpr int fftSize = 65536, fitBins = fftSize / 2 + 1;
 constexpr int past = 16384, maxTaps = 48 * hop + past + 1;
 constexpr int maxParts = (maxTaps + hop - 1) / hop;
@@ -180,7 +181,7 @@ struct Fitter : Geometry
             levels[i / 960] += double (data.neural[i]) * data.neural[i];
         }
         const auto threshold = std::max (960.e-9, *std::max_element (levels.begin(), levels.end()) * .01);
-        return input >= historySamples * 1.e-9
+        return input >= historySamples * minimumInputPower
             && std::count_if (levels.begin(), levels.end(), [threshold] (double v) { return v > threshold; }) >= 20;
     }
 
@@ -742,6 +743,7 @@ struct RoomLearning::Impl : Geometry
     Partition sum {};
     Spectrum estimate {}, corrected {};
     bool offline = false, processed = false, changed = false;
+    int activeHops = 0, idleHops = 0;
 
     void clearProfile (int64_t start, bool roomChange = false) noexcept
     {
@@ -761,6 +763,7 @@ struct RoomLearning::Impl : Geometry
         s.peak = 1.e-10f;
         s.hasBands = false;
         s.quiet = 0;
+        activeHops = idleHops = 0;
         // No large memset. Four new seconds must be captured before the
         // next fit, so every history cell and delay partition is replaced.
         if (monitor) monitor->resetCapture();
@@ -803,6 +806,35 @@ struct RoomLearning::Impl : Geometry
         profile.trust = 1.f;
         if (monitor) monitor->progress.store (100);
         return true;
+    }
+
+    // Measure incoming audio for the indicator only. Keep the estimator's
+    // contiguous waveform, lookahead and fit schedule on the sample clock.
+    void trackProgress (const float* input, bool silent) noexcept
+    {
+        double energy = 0;
+        if (! silent)
+            for (int i = 0; i < hop && energy < hop * minimumInputPower; ++i)
+                energy += double (input[i]) * input[i];
+        if (energy < hop * minimumInputPower)
+        {
+            // Hold through short pauses. After a whole empty window none
+            // of the signal counted so far is available for the next fit.
+            if (activeHops && ++idleHops == historyHops)
+            {
+                activeHops = 0;
+                monitor->resetCapture();
+            }
+            return;
+        }
+        idleHops = 0;
+        if (activeHops < firstFit)
+        {
+            ++activeHops;
+            const auto percent = std::min (99, activeHops * 100 / firstFit);
+            if (monitor->progress.load (std::memory_order_relaxed) >= 0)
+                monitor->progress.store (percent, std::memory_order_relaxed);
+        }
     }
 
     void begin (const float* input, bool learn, bool change, bool render, bool mono) noexcept
@@ -856,6 +888,8 @@ struct RoomLearning::Impl : Geometry
         const auto& mic = s.wetDelay[current];
         s.pos = (s.pos + 1) % parts;
         const auto zero = std::all_of (mic.begin(), mic.end(), [] (float x) { return x == 0.f; });
+        if (monitor && ! s.oldProfile().active && ! s.incoming().active && s.changes.none())
+            trackProgress (input, zero && current == s.raw);
         s.quiet = zero ? std::min (historyHops + support + overlap, s.quiet + 1) : 0;
         if (s.quiet < 2)
         {
@@ -918,7 +952,6 @@ struct RoomLearning::Impl : Geometry
             // Don't wake a worker to transform a window of digital silence.
             if (s.quiet >= historyHops + support + overlap)
             {
-                if (! s.oldProfile().active && monitor) monitor->progress.store (-1, std::memory_order_relaxed);
                 s.oldProfile().trust = 0;
                 // The next window will no longer be contiguous with the
                 // previous fit. Do not mix stale rows into its extended history.
@@ -944,7 +977,7 @@ struct RoomLearning::Impl : Geometry
                     if (s.hasBands && next.trust >= 0.5f && s.changes.none())
                         shared.store->offer (*this, s.epoch, channel, linked, s.bands, result);
                 }
-                else if (worker.full && ! s.oldProfile().active && monitor)
+                else if (worker.full && ! s.oldProfile().active && monitor && activeHops >= historyHops)
                     monitor->progress.store (-1, std::memory_order_relaxed);
                 if (s.oldProfile().active) s.nextTrust = confidence (result.recent, s.oldProfile().reference);
                 s.transition = frame + overlap;
@@ -957,8 +990,6 @@ struct RoomLearning::Impl : Geometry
             s.oldProfile().trust = s.nextTrust;
             if (s.incoming().active && monitor) monitor->progress.store (100, std::memory_order_relaxed);
         }
-        if (monitor && frame < firstFit && ! s.oldProfile().active && monitor->progress.load (std::memory_order_relaxed) >= 0)
-            monitor->progress.store (int (frame * 100 / firstFit), std::memory_order_relaxed);
     }
 
     void convolve (Correction& profile) noexcept
