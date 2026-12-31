@@ -49,6 +49,20 @@ bool hasCudaDevice()
 #endif
 }
 #if defined(_WIN32)
+namespace
+{
+constexpr bool hardwareAdapter(UINT vendor, UINT device, UINT flags) noexcept
+{
+    // The Basic Render Driver can also own the primary display. In that
+    // case DXGI can list it twice, once without the software flag.
+    // https://learn.microsoft.com/windows/win32/direct3ddxgi/d3d10-graphics-programming-guide-dxgi
+    return !(flags & DXGI_ADAPTER_FLAG_SOFTWARE) && !(vendor == 0x1414 && device == 0x008c);
+}
+static_assert(!hardwareAdapter(0x1414, 0x008c, 0));
+static_assert(!hardwareAdapter(0, 0, DXGI_ADAPTER_FLAG_SOFTWARE));
+static_assert(hardwareAdapter(0x1002, 0x008c, 0));
+}
+
 int directMLAdapterIndex() noexcept
 {
     // ORT expects the original DXGI ordinal, including skipped adapters.
@@ -65,7 +79,8 @@ int directMLAdapterIndex() noexcept
             IDXGIAdapter1* adapter=nullptr;
             if(factory->EnumAdapters1(index,&adapter)!=S_OK)break;
             DXGI_ADAPTER_DESC1 description{};
-            if(SUCCEEDED(adapter->GetDesc1(&description)) && !(description.Flags&DXGI_ADAPTER_FLAG_SOFTWARE)
+            if(SUCCEEDED(adapter->GetDesc1(&description)) &&
+                hardwareAdapter(description.VendorId,description.DeviceId,description.Flags)
                 && SUCCEEDED(probe(adapter,D3D_FEATURE_LEVEL_11_0,__uuidof(ID3D12Device),nullptr)))
                 found=static_cast<int>(index);
             adapter->Release();
