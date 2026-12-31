@@ -27,8 +27,9 @@ struct Model
     Variant variant;
     std::span<const char> onnx;
     std::string name;
+    dereverb::PreviewDimensions previewDimensions {};
     static Model fromFile (Variant, const std::filesystem::path&);
-    Model (Variant, std::span<const char>, std::string name = "MCRNet");
+    Model (Variant, std::span<const char>, std::string name = "MCRNet", dereverb::PreviewDimensions = {});
 private:
     std::shared_ptr<const std::vector<char>> storage;
 };

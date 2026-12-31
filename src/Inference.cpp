@@ -41,8 +41,8 @@ dereverb::BackendInfo timing (Variant variant)
     return dereverb::mcrnetTiming (shape (variant).layout, 512);
 }
 
-Model::Model (Variant v, std::span<const char> data, std::string label)
-    : variant (v), onnx (data), name (std::move (label))
+Model::Model (Variant v, std::span<const char> data, std::string label, dereverb::PreviewDimensions dims)
+    : variant (v), onnx (data), name (std::move (label)), previewDimensions (dims)
 {
     if (onnx.empty()) throw std::invalid_argument ("Empty MCRNet model");
 }
@@ -75,6 +75,17 @@ Factory makeDeviceFactory (const Model& model, GpuProvider provider, int threads
         return dereverb::makeMCRNetFactory (model.onnx.data(), model.onnx.size(), false, label.c_str(), 512,
             hidden, threads, tail, provider, std::make_shared<Model> (model), std::move (config), layout);
     };
+    const auto* full = std::getenv ("DEREVERB_GPU_FULL_PREVIEW");
+    if ((provider != GpuProvider::cuda || !options.residentState) && layout == SpectrumLayout::lookaheadMel
+        && model.previewDimensions.front() && !(full && std::string_view (full) == "1"))
+    {
+        // A provider may reject the empty tail of a single-row Slice. Keep
+        // the original eight-row graph as a compatibility fallback.
+        auto reduced = options;
+        reduced.previewDimensions = model.previewDimensions;
+        try { return create (reduced); }
+        catch (const std::exception&) {}
+    }
 #if defined(__linux__)
     if (provider == GpuProvider::cuda && options.cudaBlockingWait && options.residentState &&
         !std::getenv ("DEREVERB_GPU_GRAPHS"))

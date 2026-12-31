@@ -86,6 +86,19 @@ availableGpuProvider(), pass it as the fifth argument of makeFactory and
 call setEnabled(true). Use one controller per engine. The CPU handles startup
 and device failure. The thread count controls CPU inference.
 
+For Wide and Alternate, the optional fourth argument to the `Model`
+constructor describes an eight-hop preview implemented by three shift
+queues. Pass the six sequence-dimension offsets **only** for an export
+verified to read the oldest row and append one new row in each queue.
+The DeReverb build selects these by file SHA-256. Other exports and
+`Model::fromFile` use the full graph by default.
+
+When host tensors are used for device inference, the loader can then
+request just one row in each direction and maintain the rest per channel.
+It retries the full graph if setup fails. Set `DEREVERB_GPU_FULL_PREVIEW=1`
+to compare against that path. The default CPU and resident CUDA paths
+use the original model bytes.
+
 For optional CPU model sharing, pass a fresh
 `std::make_shared<dereverb::CpuSharing>()` as the sixth argument of
 `makeFactory` for each engine. Reuse the same immutable model bytes across

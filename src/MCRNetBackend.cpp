@@ -97,6 +97,12 @@ void validateDeviceEstimate(std::span<const float> estimate) {
 // therefore use one fixed binding, always submitted from the same thread.
 using StateBank = std::array<std::vector<float>,maxSlots>;
 using StreamBanks = std::array<StateBank,2>;
+// Copy a host preview queue into time order only at a device switch or fork.
+void readQueue(const std::vector<float>& ring,size_t head,float* dst) {
+    const auto split=ring.size()/melLookaheadHops*head;
+    std::copy_n(ring.data()+split,ring.size()-split,dst);
+    std::copy_n(ring.data(),split,dst+ring.size()-split);
+}
 class SharedGraph {
 public:
     explicit SharedGraph(std::unique_ptr<CudaStateIo> workspace)
@@ -109,16 +115,6 @@ public:
         const auto& queues=io->previewQueues();
         return !queues.empty() && slot>=queues.front().slot;
     }
-    void read(const StreamBanks& states,int active,size_t head,size_t slot,float* dst) const {
-        if(!queued(slot)) {
-            std::copy(states[active][slot].begin(),states[active][slot].end(),dst);
-            return;
-        }
-        const auto& ring=states[0][slot];
-        const auto split=ring.size()/melLookaheadHops*head;
-        std::copy_n(ring.data()+split,ring.size()-split,dst);
-        std::copy_n(ring.data(),split,dst+ring.size()-split);
-    }
     // The session inference mutex serializes callers through completion.
     void run(uint64_t revision, StreamBanks& states, int active, size_t& head, int slots,
              const float* spectrum, std::span<float> estimate, LargeHistory* history) {
@@ -128,7 +124,9 @@ public:
         // Consecutive hops from one stream already have its state on device.
         for(int i=0;i<slots;++i) {
             if(io->hostUpdated(i) ? history!=nullptr : lastRevision==revision)continue;
-            read(states,active,head,i,io->mutableState(bank,i));
+            auto* dst=io->mutableState(bank,i);
+            if(queued(i))readQueue(states[0][i],head,dst);
+            else std::copy(states[active][i].begin(),states[active][i].end(),dst);
         }
         lastRevision=0; // A failed submission cannot be reused.
         frame=spectrum;
@@ -178,6 +176,7 @@ struct Resources {
     bool serializeGpu=true;
     bool resident=false;
     bool cudaGraph=false;
+    bool singleRow=false;
     const void* modelIdentity=nullptr;
     std::size_t modelBytes=0;
 #if ORT_API_VERSION < 24
@@ -255,7 +254,7 @@ public:
         }
         using Shape=std::vector<int64_t>;
         const int global=large?1024:compact?128:hidden==144?256:384;
-        const int pending=compact?1:melLookaheadHops;
+        const int pending=compact || resources->singleRow?1:melLookaheadHops;
         const Shape spec{1,1,bins,2};
         std::vector<Shape> shapes{spec}, resultShapes;
         std::vector<size_t> ports;
@@ -291,10 +290,23 @@ public:
             for(auto d:dims)count*=size_t(d);
             return count;
         };
-        for(int i=0;i<slots;++i)
-            for(auto& b:cache)b[i].resize(elements(shapes[i+1]));
-        const auto inData=[&](int bank,int i){return i?cache[bank][i-1].data():inputSpectrum.data();};
-        const auto outData=[&](int bank,int i){return i?cache[1-bank][ports[i]-1].data():outputSpectrum.data();};
+        for(int i=0;i<slots;++i) {
+            const size_t size=elements(shapes[i+1]);
+            // For a one-row graph bank 0 holds the complete ring. Bank 1
+            // holds two fixed-address transfer rows, input then output.
+            cache[0][i].resize(singleRow(i)?size*melLookaheadHops:size);
+            cache[1][i].resize(singleRow(i)?size*2:size);
+        }
+        const auto inData=[&](int bank,int i){
+            if(!i)return inputSpectrum.data();
+            return cache[singleRow(i-1)?1:bank][i-1].data();
+        };
+        const auto outData=[&](int bank,int i){
+            if(!i)return outputSpectrum.data();
+            const auto slot=ports[i]-1;
+            if(singleRow(slot))return cache[1][slot].data()+cache[1][slot].size()/2;
+            return cache[1-bank][slot].data();
+        };
 #if !defined(__APPLE__)
         if(openvino) {
             // Retain only immutable port descriptors, never references to
@@ -382,13 +394,13 @@ public:
             // LargeHistory::prepare reconstructs every other input before
             // inference. Only the five recurrent states survive verbatim.
             if(large && (i<4 || i>8))continue;
-            const auto dstBank=resources->sharedGraph && resources->sharedGraph->queued(i)?0:b;
+            const auto dstBank=queued(i)?0:b;
             auto* dst=cudaIo?cudaIo->mutableState(b,i):cache[dstBank][i].data();
-            if(s->resources->sharedGraph)
-                s->resources->sharedGraph->read(s->cache,b,s->previewHead,i,dst);
+            if(s->queued(i))
+                readQueue(s->cache[0][i],s->previewHead,dst);
             else {
                 const auto* from=s->cudaIo?s->cudaIo->state(b,i):s->cache[b][i].data();
-                std::copy_n(from,cache[b][i].size(),dst);
+                std::copy_n(from,cache[0][i].size(),dst);
             }
         }
         if(compactHistory)*compactHistory=*s->compactHistory;
@@ -421,6 +433,22 @@ public:
         nextOutput+=externalHop;
     }
 private:
+    bool singleRow(size_t i) const noexcept {return resources->singleRow && i>=5;}
+    bool queued(size_t i) const noexcept {
+        return singleRow(i) || (resources->sharedGraph && resources->sharedGraph->queued(i));
+    }
+    // Read the oldest row before inference. Commit its replacement only
+    // after a valid estimate, so a failed submission is still CPU-retryable.
+    void transferPreview(bool commit) noexcept {
+        for(int i=5;i<8;++i) {
+            const auto stride=cache[1][i].size()/2;
+            auto* row=cache[0][i].data()+previewHead*stride;
+            auto* io=cache[1][i].data();
+            if(commit)std::copy_n(io+stride,stride,row);
+            else std::copy_n(row,stride,io);
+        }
+        if(commit)previewHead=(previewHead+1)%melLookaheadHops;
+    }
     void runFrame(int64_t center,RoomLearning* room) {
         const int bands=large?7:3;
         if(room && !room->acceptsBandSize(cache[bank][bands].size()))
@@ -460,6 +488,7 @@ private:
         for(int i=0;i<bins;++i){inputSpectrum[2*i]=spectrum[i].r;inputSpectrum[2*i+1]=spectrum[i].i;}}
         auto* graph=resources->sharedGraph.get();
         if(largeHistory && !graph)largeHistory->prepare(write);
+        if(resources->singleRow)transferPreview(false);
 #if !defined(__APPLE__)
         if(openvino) {
             if(pooled) pooled->infer(bank);
@@ -482,6 +511,7 @@ private:
         if(resources->gpu && !graph)validateDeviceEstimate({outputSpectrum.data(),size_t(2*bins)});
         silentFrames=nextSilentFrames;
         bank^=1;
+        if(resources->singleRow)transferPreview(true);
         if(compactHistory)compactHistory->advance(write);
         if(largeHistory && !graph)largeHistory->advance(inputSpectrum.data(),read);
         if(room && room->captureDue())room->captureBands(read(bands),read(bands+1));
@@ -580,7 +610,7 @@ BackendFactory makeMCRNetFactory(const void* data,std::size_t bytes,bool openvin
     if(gpu!=GpuProvider::none)sharing.reset();
     // Embedded model identity + configuration. Weak entries release VRAM when
     // the last instance is destroyed. Stream buffers never enter this cache.
-    using Key=std::tuple<const void*,std::size_t,int,int,bool,bool,bool,std::string,std::string,bool,SpectrumLayout,int,int>;
+    using Key=std::tuple<const void*,std::size_t,int,int,bool,bool,bool,std::string,std::string,bool,SpectrumLayout,int,int,PreviewDimensions>;
     static std::mutex gpuMutex,cpuMutex;
     static std::map<Key,std::weak_ptr<Resources>> gpuCache,cpuCache;
     auto& cacheMutex=sharing?cpuMutex:gpuMutex;
@@ -591,7 +621,7 @@ BackendFactory makeMCRNetFactory(const void* data,std::size_t bytes,bool openvin
         && gpuOptions.cudaBlockingWait;
     const Key key{data,bytes,threads,static_cast<int>(gpu),gpuOptions.residentState,
                   gpuOptions.cudaGraph,cudaBlockingWait,gpuOptions.engineCachePath,gpuOptions.cachePrefix,
-                  openvino,layout,modelHop,hidden};
+                  openvino,layout,modelHop,hidden,gpuOptions.previewDimensions};
     // A graph session serializes inference. Give each playback backend its own
     // submission stream so independent stereo tracks can overlap on the GPU.
     const bool shareSession=sharing || (gpu!=GpuProvider::none && !(gpu==GpuProvider::cuda && gpuOptions.cudaGraph) && (gpu!=GpuProvider::coreML || gpuOptions.shareCoreMLSession));
@@ -617,6 +647,24 @@ BackendFactory makeMCRNetFactory(const void* data,std::size_t bytes,bool openvin
     resources->modelIdentity=data;resources->modelBytes=bytes;
     resources->resident=gpuOptions.residentState && gpu==GpuProvider::cuda;
     if(resources->resident)resources->transfers=std::make_shared<CudaTransfers>(cudaBlockingWait);
+    std::vector<char> deviceModel;
+    const auto* graphBytes=static_cast<const char*>(data);
+    if(gpuOptions.previewDimensions.front()) {
+        if(layout!=SpectrumLayout::lookaheadMel || resources->resident || sharing)
+            throw std::invalid_argument("Single-row preview requires a Wide model with host I/O");
+        // Only the six verified sequence dimensions differ. Never edit
+        // embedded bytes or use this transient buffer as the cache key.
+        deviceModel.assign(graphBytes,graphBytes+bytes);
+        for(const auto offset:gpuOptions.previewDimensions) {
+            // TensorShapeProto.Dimension { dim_value: 8 } (a two-byte submessage).
+            if(offset<3 || offset>=bytes || deviceModel[offset-3]!=0x0a ||
+               deviceModel[offset-2]!=2 || deviceModel[offset-1]!=8 || deviceModel[offset]!=melLookaheadHops)
+                throw std::invalid_argument("Mismatched Wide preview dimensions");
+            deviceModel[offset]=1;
+        }
+        graphBytes=deviceModel.data();
+        resources->singleRow=true;
+    }
 #if !defined(__APPLE__)
     if(openvino) {
 #if defined(_WIN32)
@@ -624,7 +672,7 @@ BackendFactory makeMCRNetFactory(const void* data,std::size_t bytes,bool openvin
 #else
         auto& core=ovCore();
 #endif
-        auto read=[&core,data,bytes] { return core.read_model(std::string(static_cast<const char*>(data),bytes),ov::Tensor{}); };
+        auto read=[&core,graphBytes,bytes] { return core.read_model(std::string(graphBytes,bytes),ov::Tensor{}); };
         if(gpu==GpuProvider::openVino)
         {
             auto graph=read();
@@ -683,7 +731,7 @@ BackendFactory makeMCRNetFactory(const void* data,std::size_t bytes,bool openvin
                     utsname system{};
                     if(uname(&system)!=0)throw std::runtime_error("Cannot identify CoreML cache platform");
                     const auto scope="ort-"+std::string(OrtGetApiBase()->GetVersionString())+"-coreml-"+
-                        system.machine+"-"+system.release+"-cpuandgpu-f32acc";
+                        system.machine+"-"+system.release+"-cpuandgpu-f32acc"+(resources->singleRow?"-preview1":"");
                     const auto path=std::filesystem::u8path(gpuOptions.engineCachePath)/scope/gpuOptions.cachePrefix;
                     std::filesystem::create_directories(path);
                     settings["ModelCacheDirectory"]=path.string();
@@ -711,7 +759,7 @@ BackendFactory makeMCRNetFactory(const void* data,std::size_t bytes,bool openvin
 #endif
             }
         }
-        resources->ort=Ort::Session(resources->env,data,bytes,options);
+        resources->ort=Ort::Session(resources->env,graphBytes,bytes,options);
         // Registration alone is insufficient. ORT can place the entire
         // network on CPU. Permit a partitioned model, but reject zero work.
         if(expectedProvider) {
@@ -729,9 +777,9 @@ BackendFactory makeMCRNetFactory(const void* data,std::size_t bytes,bool openvin
             resources->cudaHostAllocator = Ort::Allocator(resources->ort,
                 Ort::MemoryInfo("CudaPinned",OrtDeviceAllocator,0,OrtMemTypeCPUOutput));
     }
-    if(gpu!=GpuProvider::none && gpu!=GpuProvider::openVino) {
+    if(gpu!=GpuProvider::none && (gpu!=GpuProvider::openVino || resources->singleRow)) {
         // Exercise device execution before publishing this shared session.
-        auto probe=std::make_unique<Backend>(resources,false,modelHop,hidden,label,SilenceTail{},layout);
+        auto probe=std::make_unique<Backend>(resources,openvino,modelHop,hidden,label,SilenceTail{},layout);
         std::array<float,externalHop> input{},output{};input.fill(.001f);
         for(int i=0;i<12;++i)probe->processHop(input.data(),output.data());
     }
@@ -739,6 +787,7 @@ BackendFactory makeMCRNetFactory(const void* data,std::size_t bytes,bool openvin
     }
     if(sharing)sharing->session=resources;
     auto backendLabel = std::string(label);
+    if (resources->singleRow) backendLabel += " - single-row preview";
     if (resources->sharedGraph) backendLabel += " - CUDA graph";
     if (cudaBlockingWait) backendLabel += " - blocking waits";
     return [resources,sharing,openvino,modelHop,hidden,layout,label=std::move(backendLabel),tail=std::move(tail)] {

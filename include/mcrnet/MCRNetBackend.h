@@ -1,8 +1,13 @@
 #pragma once
 #include "EnhancementBackend.h"
 #include "GpuInference.h"
+#include <array>
 #include <chrono>
 namespace dereverb {
+// Optional export metadata for Wide models with three eight-hop shift queues.
+// The six byte positions are the ONNX sequence dimensions of the three inputs
+// and outputs. A zero-initialized descriptor always uses the original graph.
+using PreviewDimensions = std::array<std::size_t, 6>;
 struct MCRNetGpuOptions {
     bool residentState = true;
     bool cudaGraph = false;
@@ -10,6 +15,7 @@ struct MCRNetGpuOptions {
     std::string engineCachePath;
     std::string cachePrefix;
     bool cudaBlockingWait = true;
+    PreviewDimensions previewDimensions {};
 };
 enum class SpectrumLayout { lookaheadMel, compactPreview, largeJoint };
 // Optional CPU session sharing. Create one token per engine, shared by its
