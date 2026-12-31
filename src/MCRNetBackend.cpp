@@ -180,6 +180,8 @@ struct Resources {
     bool cudaGraph=false;
     const void* modelIdentity=nullptr;
     std::size_t modelBytes=0;
+#if ORT_API_VERSION < 24
+    // Older vendor SDKs predate the graph assignment query.
     const char* expectedProvider="";
     std::atomic<bool> gpuNodesAssigned{false};
     static void ORT_API_CALL log(void* context,OrtLoggingLevel,const char*,const char*,const char*,const char* message) noexcept
@@ -188,6 +190,7 @@ struct Resources {
         if(message && std::strstr(message,"placed on [") && std::strstr(message,resource->expectedProvider))
             resource->gpuNodesAssigned.store(true);
     }
+#endif
     // Own the runtime lifetime together with its sessions on every platform.
     // CUDA must release its environment before process/driver exit handlers.
     Ort::Env env=makeOnnxEnvironment(ORT_LOGGING_LEVEL_WARNING,"MCRNet");
@@ -566,6 +569,13 @@ BackendFactory makeMCRNetFactory(const void* data,std::size_t bytes,bool openvin
                                       const char* label,int modelHop,int hidden,int threads,SilenceTail tail,GpuProvider gpu,std::shared_ptr<const void> owner,MCRNetGpuOptions gpuOptions,SpectrumLayout layout,std::shared_ptr<CpuSharing> sharing) {
     if(threads==0)threads=defaultInferenceThreads();
     if(threads<1)throw std::runtime_error("Invalid MCRNet thread count");
+#if defined(__APPLE__)
+    if(openvino || gpu==GpuProvider::openVino)
+        throw std::runtime_error("OpenVINO is not compiled into this build");
+#elif defined(_WIN32)
+    if(gpu==GpuProvider::openVino && isRunningUnderWine())
+        throw std::runtime_error("OpenVINO GPU is unavailable under Wine");
+#endif
     if(gpu!=GpuProvider::none)openvino=gpu==GpuProvider::openVino;
     if(gpu!=GpuProvider::none)sharing.reset();
     // Embedded model identity + configuration. Weak entries release VRAM when
@@ -640,15 +650,19 @@ BackendFactory makeMCRNetFactory(const void* data,std::size_t bytes,bool openvin
         Ort::SessionOptions options;options.SetIntraOpNumThreads(threads);options.SetInterOpNumThreads(1);
         options.SetGraphOptimizationLevel(GraphOptimizationLevel::ORT_ENABLE_ALL);
         options.AddConfigEntry("session.intra_op.allow_spinning","0");options.AddConfigEntry("session.inter_op.allow_spinning","0");
+        const char* expectedProvider=nullptr;
         if(gpu!=GpuProvider::none) {
-            // Observe graph placement without GPU profiling/CUPTI or temporary
-            // files. Unsupported all-CPU partitioning is rejected after warmup.
-            resources->expectedProvider=gpu==GpuProvider::cuda?"CUDAExecutionProvider":
+            expectedProvider=gpu==GpuProvider::cuda?"CUDAExecutionProvider":
                 gpu==GpuProvider::directML?"DmlExecutionProvider":gpu==GpuProvider::migraphX?
                 "MIGraphXExecutionProvider":"CoreMLExecutionProvider";
+#if ORT_API_VERSION >= 24
+            options.AddConfigEntry("session.record_ep_graph_assignment_info","1");
+#else
+            resources->expectedProvider=expectedProvider;
             options.SetLogSeverityLevel(0);
             Ort::ThrowOnError(Ort::GetApi().SetSessionLogVerbosityLevel(options,1));
             Ort::ThrowOnError(Ort::GetApi().SetUserLoggingFunction(options,&Resources::log,resources.get()));
+#endif
             if(gpu==GpuProvider::cuda) {
 #if defined(__linux__) && defined(DEREVERB_LINUX_CUDA_ROOT)
                 loadLocalCudaRuntime();
@@ -698,6 +712,19 @@ BackendFactory makeMCRNetFactory(const void* data,std::size_t bytes,bool openvin
             }
         }
         resources->ort=Ort::Session(resources->env,data,bytes,options);
+        // Registration alone is insufficient. ORT can place the entire
+        // network on CPU. Permit a partitioned model, but reject zero work.
+        if(expectedProvider) {
+#if ORT_API_VERSION >= 24
+            const auto partitions=resources->ort.GetEpGraphAssignmentInfo();
+            const bool assigned=std::any_of(partitions.begin(),partitions.end(),[&](const auto& p) {
+                return p.GetEpName()==expectedProvider && !p.GetNodes().empty();
+            });
+#else
+            const bool assigned=resources->gpuNodesAssigned.load();
+#endif
+            if(!assigned)throw std::runtime_error(std::string("No model nodes were assigned to ")+expectedProvider);
+        }
         if (resources->transfers && resources->transfers->nativeStream())
             resources->cudaHostAllocator = Ort::Allocator(resources->ort,
                 Ort::MemoryInfo("CudaPinned",OrtDeviceAllocator,0,OrtMemTypeCPUOutput));
@@ -707,7 +734,6 @@ BackendFactory makeMCRNetFactory(const void* data,std::size_t bytes,bool openvin
         auto probe=std::make_unique<Backend>(resources,false,modelHop,hidden,label,SilenceTail{},layout);
         std::array<float,externalHop> input{},output{};input.fill(.001f);
         for(int i=0;i<12;++i)probe->processHop(input.data(),output.data());
-        if(!resources->gpuNodesAssigned.load())throw std::runtime_error("No model nodes were assigned to the GPU provider");
     }
     if(shareSession)cache[key]=resources;
     }

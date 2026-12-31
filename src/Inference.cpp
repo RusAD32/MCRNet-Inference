@@ -73,7 +73,7 @@ Factory makeDeviceFactory (const Model& model, GpuProvider provider, int threads
     const auto create = [&] (GpuOptions config)
     {
         return dereverb::makeMCRNetFactory (model.onnx.data(), model.onnx.size(), false, label.c_str(), 512,
-            hidden, threads, tail, provider, {}, std::move (config), layout);
+            hidden, threads, tail, provider, std::make_shared<Model> (model), std::move (config), layout);
     };
 #if defined(__linux__)
     if (provider == GpuProvider::cuda && options.cudaBlockingWait && options.residentState &&
@@ -92,8 +92,10 @@ Factory makeFactory (const Model& model, Runtime runtime, int threads, SilenceTa
                      std::shared_ptr<GpuController> gpu, std::shared_ptr<dereverb::CpuSharing> sharing)
 {
     const auto [hidden, layout] = shape (model.variant);
-    // A shared CPU model may be recompiled long after the factory is gone.
-    auto owner = sharing ? std::make_shared<Model> (model) : nullptr;
+    // Both CPU state transfers and GPU session sharing key on the byte
+    // address. Keep file storage alive even when the caller supplied a
+    // temporary Model and the original factory has already been destroyed.
+    auto owner = std::make_shared<Model> (model);
     auto cpu = dereverb::makeMCRNetFactory (model.onnx.data(), model.onnx.size(),
         supportedRuntime (runtime) == Runtime::openVino, model.name.c_str(), 512, hidden,
         threads, tail, GpuProvider::none, std::move(owner), {}, layout, std::move(sharing));

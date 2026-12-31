@@ -282,7 +282,13 @@ public:
     void waitForFinalHop()noexcept override { slot->finished.acquire(); }
     void reset()override
     {
-        cpu->reset();if(slot->state.load()==2)slot->backend->reset();mix=0;fresh=true;
+        cpu->reset();
+        mix=0;
+        fresh=true;
+        if(slot->state.load()!=2)return;
+        try {slot->backend->reset();}
+        catch(const std::exception& e){controller->fail(e.what());}
+        catch(...){controller->fail("GPU state reset failed");}
     }
     bool copyStateFrom(const EnhancementBackend& other)override
     {
@@ -293,9 +299,24 @@ public:
         const bool targetReady=slot->state.load()==2;
         const auto& active=source->mix==1 && sourceReady ? *source->slot->backend : *source->cpu;
         if(!cpu->copyStateFrom(active))return false;
-        if(targetReady && !slot->backend->copyStateFrom(sourceReady && source->mix>0
-            ? *source->slot->backend : *cpu))return false;
-        mix=sourceReady && targetReady ? source->mix : 0;fresh=source->fresh;return true;
+        // The CPU fork is now valid. A device-side failure must not make
+        // StreamingEngine discard it and stop processing both channels.
+        // An inactive device imports from the CPU on its first active hop.
+        mix=0;
+        fresh=source->fresh;
+        if(sourceReady && targetReady && source->mix>0)
+        {
+            try
+            {
+                if(slot->backend->copyStateFrom(*source->slot->backend))
+                    mix=source->mix;
+                else
+                    controller->fail("GPU stereo state transfer failed");
+            }
+            catch(const std::exception& e){controller->fail(e.what());}
+            catch(...){controller->fail("GPU stereo state transfer failed");}
+        }
+        return true;
     }
     void processHop(const float* input,float* output)override
     {
